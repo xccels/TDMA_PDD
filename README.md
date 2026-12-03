@@ -29,8 +29,8 @@ mpirun -np <number_of_gpus> ./tdma_v2026_PDD
 
 ## Requirements
 
-- **CPU library (PDD_TDMA_CPU)** must be compiled with MVAPICH2 2.3.6 and the Intel Fortran Compiler 18.0.3.
-- **GPU libraries (PDD_TDMA_GPU, Pipelined_TDMA)** must be compiled with NVIDIA HPC SDK 24.1 (nvfortran, CUDA 12.3, cuSPARSE) and its bundled MPI.
+- **CPU library (PDD_TDMA_CPU)** can be compiled with MVAPICH2 2.3.6 and the Intel Fortran Compiler 18.0.3.
+- **GPU libraries (PDD_TDMA_GPU, Pipelined_TDMA)** can be compiled with NVIDIA HPC SDK 24.1 (nvfortran, CUDA 12.3, cuSPARSE) and its bundled MPI.
 
 Set the compiler and library paths in each `Makefile.inc` for your system. See the README in each
 folder for build options and run instructions.
