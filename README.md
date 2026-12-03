@@ -1,84 +1,49 @@
-# TDMA_PDD_CPU: Multi-dimensional Diagonal Dominant Tridiagonal Matrix Algorithm Library
-![](https://img.shields.io/badge/Fortran-Fortran_90-blue.svg)
-[![](https://img.shields.io/badge/docs-passing-green.svg)](https://xccels.github.io/TDMA_PDD_CPU)
-![](https://img.shields.io/badge/license-MIT_License-yellow.svg)
-This library provides efficient parallel computation for multidimensional TDMA.
+# Pipelined_PDD_TDMA: Parallel Tridiagonal Matrix Algorithm Libraries for CPUs and GPUs
 
-The parallel multi-dimensional TDMA for data of size (nx, ny, nz) using npx*npy*npz processors with this library proceeds through the following steps:
+![](https://img.shields.io/badge/Fortran-Fortran_90%20%7C%20CUDA_Fortran-blue.svg)
+![](https://img.shields.io/badge/license-BSD_3--Clause-blue.svg)
 
-1.	Allocation: The tri-diagonal matrix and the RHS (Right-hand side) vector are allocated to each processor in sizes of (nx/npx, ny/npy, nz/npz) using MPI_Send and MPI_Recv.
-2.	Transpose: Transpose the data so that the index of the dimension to be solved (e.g., y-direction) comes first.
-(nx/npx, ny/npy, nz/npz) -> (ny/npy, nx/npx, nz/npz)
-3.	Computation: Perform TDMA using the PDD algorithm.
+This repository collects three parallel tridiagonal matrix algorithm (TDMA) libraries for
+large-scale simulations on distributed-memory systems. Each library is self-contained in its
+own folder with its own build files, example problem, README and LICENSE.
 
-(Modules corresponding to steps (1), (2), and (3))
+| Folder | Library | Target | Language | Method |
+|---|---|---|---|---|
+| [`PDD_TDMA_CPU`](./PDD_TDMA_CPU) | PDD_TDMA (CPU) | Multi-core CPUs (MPI) | Fortran 90 + MPI | Parallel diagonal dominant (PDD) algorithm for multi-dimensional, diagonally dominant tridiagonal systems |
+| [`PDD_TDMA_GPU`](./PDD_TDMA_GPU) | PDD_TDMA (GPU) | Multi-GPU (MPI) | CUDA Fortran + MPI | PDD algorithm for diagonally dominant tridiagonal systems on multiple GPUs, with a batched Thomas kernel for local systems |
+| [`Pipelined_TDMA`](./Pipelined_TDMA) | Pipelined_TDMA | Multi-GPU (CUDA-aware MPI) | CUDA Fortran + MPI | Pipelined divide-and-conquer (PPT-based) TDMA for general tridiagonal systems, overlapping communication with computation |
 
-The PDD algorithm, proposed by Sun et al. (1989), is a method for solving TDMA of diagonally dominant tridiagonal matrices. This library applies this method to CPU multi-dimensional TDMA, reducing data communication between processors, thereby improving computation speed and achieving high scalability.
- 
-# Authors
-- Hojun Moon (mhj2013@postech.ac.kr), Mechanical Engineering, POSTECH
-- Seungchan Kim (macks1029@postech.ac.kr), Mechanical Engineering, POSTECH
-- Jihoo Kim (hugh577@postech.ac.kr), Mechanical Engineering, POSTECH
+## Quick start
+
+Each library is built from its own folder. For example:
+
+```
+git clone https://github.com/xccels/TDMA_PDD.git
+cd TDMA_PDD/PDD_TDMA_GPU
+make            # adjust Makefile.inc for your compiler / NVIDIA HPC SDK first
+cd run
+mpirun -np <number_of_gpus> ./tdma_v2026_PDD
+```
+
+See the README in each folder for prerequisites, build options and run instructions.
+
+## Authors
+
+- Seungchan Kim, Mechanical Engineering, POSTECH
+- Jihoo Kim, Mechanical Engineering, POSTECH
+- Hojun Moon, Mechanical Engineering, POSTECH (PDD_TDMA CPU)
+- Sanghyun Ha, Mechanical Engineering, POSTECH (PDD_TDMA GPU, Pipelined_TDMA)
 - Donghyun You (dhyou@postech.ac.kr), Mechanical Engineering, POSTECH
 
-# Usage
-## Downloading TDMA_PDD_CPU
-The repository can be cloned as follows:
+## Citation
 
-```
-git clone https://github.com/MPMC-Lab/TDMA_PDD_CPU.git
-```
-Alternatively, the source files can be downloaded through github menu 'Download ZIP'.
+If you use these libraries, please cite the corresponding papers.
 
-## Compile
-### [Prerequisites](./doc/2_installation.md)
-Prerequisites to compile TDMA_PDD_CPU are as follows:
-* MPI (MVAPICH 2-2.3.6)
-* Fortran compiler (Intel Fortran Compiler 18.0.3)
+- PDD_TDMA (CPU): H. Moon, S. Hong, D. You, "Application of the parallel diagonal dominant algorithm for the incompressible Navier-Stokes equations," *J. Comput. Phys.* 423 (2020) 109795.
+- PDD_TDMA (GPU): S. Ha, J. Park, D. You, "A multi-GPU method for ADI-based fractional-step integration of incompressible Navier-Stokes equations," *Comput. Phys. Commun.* 265 (2021) 107999.
+- Pipelined_TDMA: S. Kim, J. Kim, S. Ha, D. You, "A Highly Scalable Pipelined Tridiagonal Matrix Algorithm for GPUs and Its Application to Incompressible Navier-Stokes Solver," arXiv:2509.03933.
 
-### Compile and build
-* Build TDMA_PDD_CPU
-    ```
-	make lib
-	```
-* Build an example problem after build TDMA_PDD_CPU
+## License
 
-    ```
-	make example
-	```
-* Build all
-
-    ```
-	make all
-	```
-
-## Running the example
-After building the example file, an executable binary, `tdma_pdd_cpu`, is built in the `run` folder. The `input.dat` file in the `run` folder is a pre-defined input file, and the `tdma_pdd_cpu` can be executed as follows:
-    ```
-	mpirun -np 8 ./tdma_pdd_cpu >log &
-    ```
-Output is the error of PDD method and error would be machine error if you choose appropriated number of grid and processors. Note that in this example, diagonal dominance was forced by setting a=0.1*rand(), b=1, and c=0.1*rand(), where a, b, and c are entries in the tridiagonal matrix.
-
-# Folder structure
-* `src` : source files of TDMA_PDD_CPU
-* `example` : validation and performance checking of TDMA_PDD_CPU
-* `include` : contains header files created after building and required codes
-* `lib` : a static library of TDMA_PDD_CPU is created after building
-and header files of required codes are contained.
-* `doc` : documentation
-* `run` : an executable binary file for the example problem is created after building
-
-# Cite
-Please use the following bibtex, when you refer to this project.
-
-
-@article{moon2020application,
-  title={Application of the parallel diagonal dominant algorithm for the incompressible Navier-Stokes equations},
-  author={Moon, Hojun and Hong, Seungpyo and You, Donghyun},
-  journal={Journal of Computational Physics},
-  volume={423},
-  pages={109795},
-  year={2020},
-  publisher={Elsevier}
-}
-
+All libraries are distributed under the BSD 3-Clause License. See [LICENSE](./LICENSE) and the
+LICENSE file in each folder.
