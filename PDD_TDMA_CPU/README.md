@@ -33,7 +33,7 @@ Alternatively, the source files can be downloaded through github menu 'Download 
 
 ## Compile
 ### [Prerequisites](./doc/2_installation.md)
-TDMA_PDD_CPU must be compiled with the following:
+TDMA_PDD_CPU can be compiled with the following:
 * MPI: MVAPICH2 2.3.6
 * Fortran compiler: Intel Fortran Compiler 18.0.3
 
