@@ -1,8 +1,8 @@
-# TDMA_PDD_CPU: Multi-dimensional Diagonal Dominant Tridiagonal Matrix Algorithm Library
+# PDD_TDMA (CPU): Multi-dimensional Parallel TDMA Library for Diagonally Dominant Tridiagonal Systems
 ![](https://img.shields.io/badge/Fortran-Fortran_90-blue.svg)
 [![](https://img.shields.io/badge/docs-passing-green.svg)](https://xccels.github.io/TDMA_PDD)
 ![](https://img.shields.io/badge/license-BSD_3--Clause-blue.svg)
-This library provides efficient parallel computation for multidimensional TDMA.
+This library provides multi-dimensional parallel computation of diagonally dominant tridiagonal systems on CPUs, based on the parallel diagonal dominant (PDD) algorithm.
 
 The parallel multi-dimensional TDMA for data of size (nx, ny, nz) using npx*npy*npz processors with this library proceeds through the following steps:
 
@@ -33,9 +33,11 @@ Alternatively, the source files can be downloaded through github menu 'Download 
 
 ## Compile
 ### [Prerequisites](./doc/2_installation.md)
-Prerequisites to compile TDMA_PDD_CPU are as follows:
-* MPI (MVAPICH 2-2.3.6); set `FC` in `Makefile.inc` to your MPI Fortran wrapper
-* Fortran compiler (Intel Fortran Compiler 18.0.3)
+TDMA_PDD_CPU must be compiled with the following:
+* MPI: MVAPICH2 2.3.6
+* Fortran compiler: Intel Fortran Compiler 18.0.3
+
+Set `FC` in `Makefile.inc` to the MVAPICH2 `mpif90` wrapper on your system.
 
 ### Compile and build
 * Build TDMA_PDD_CPU
