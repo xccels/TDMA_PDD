@@ -3,10 +3,15 @@
 !!    NVIDIA HPC SDK / NVFORTRAN
 !!
 !!    DESCRIPTION
-!!       PDD-TDMA example solver for GPU systems.
-!!       The solver applies the PDD method to independent tridiagonal
-!!       systems in the Y direction and uses a pipelined Thomas kernel
-!!       for the local systems.
+!!       Multi-dimensional parallel TDMA for diagonally dominant
+!!       tridiagonal systems on multiple GPUs (PDD_TDMA GPU).
+!!       The solver applies the parallel diagonal dominant (PDD) method
+!!       to independent tridiagonal systems in the Y direction and uses
+!!       a pipelined Thomas kernel for the local systems.
+!!
+!!    REQUIREMENTS
+!!       Can be compiled with NVIDIA HPC SDK 24.1 (nvfortran, CUDA 12.3)
+!!       and its bundled MPI (HPC-X).
 !!
 !!    TEST PROBLEM
 !!       The exact solution is f(x,y,z) = x + 2y + 3z, where x, y, and z
