@@ -67,8 +67,8 @@ folder for build options and run instructions.
 
 - Seungchan Kim, Mechanical Engineering, POSTECH
 - Jihoo Kim, Mechanical Engineering, POSTECH
-- Hojun Moon, Mechanical Engineering, POSTECH (PDD_TDMA CPU)
 - Sanghyun Ha, Mechanical Engineering, POSTECH (PDD_TDMA GPU, Pipelined_TDMA)
+- Hojun Moon, Mechanical Engineering, POSTECH (PDD_TDMA CPU)
 - Donghyun You (dhyou@postech.ac.kr), Mechanical Engineering, POSTECH
 
 ## Citation
