@@ -1,0 +1,66 @@
+!>======================================================================
+!!
+!!    NVIDIA HPC SDK / NVFORTRAN
+!!
+!!    DESCRIPTION
+!!       PDD-TDMA example solver for GPU systems.
+!!       The solver applies the PDD method to independent tridiagonal
+!!       systems in the Y direction and uses a pipelined Thomas kernel
+!!       for the local systems.
+!!
+!!    TEST PROBLEM
+!!       The exact solution is f(x,y,z) = x + 2y + 3z, where x, y, and z
+!!       are physical cell-center coordinates. The example builds the
+!!       right-hand side from this solution and solves the resulting
+!!       Y-direction system. Its tridiagonal coefficients discretize
+!!       I - coef*d^2/dy^2 on the nonuniform Y grid. The coefficients vary
+!!       with Y and are shared by each (i,k) line. Set coef in run/tdma.in.
+!!       The program reports maximum relative error and mean absolute error.
+!!       The batch timing routine uses separate synthetic data.
+!!
+!!    DIRECTORY STRUCTURE
+!!       src/       PDD-TDMA library source and library Makefile
+!!       examples/  Example driver, grid setup, and example Makefile
+!!       include/   Generated Fortran module files
+!!       lib/       Generated static library
+!!       run/       Runtime input, executable, and run instructions
+!!
+!!    BUILD
+!!       From this directory, run:
+!!          make
+!!
+!!       The executable is placed in run/.
+!!       Adjust compiler flags and NVHPC_ROOT in Makefile.inc for the local NVIDIA HPC SDK installation.
+!!
+!!    RUN
+!!       cd run
+!!       mpirun -np <number_of_gpus> ./tdma_v2026_PDD
+!!
+!!       The executable reads tdma.in from its current directory. Set the
+!!       GPU count in tdma.in to match the MPI process count.
+!!
+!!    CLEAN
+!!       From the project directory, run:
+!!          make clean
+!!
+!!    PDD ERROR BOUND
+!!       This diagnostic is printed when dump=2. The reported q is the
+!!       maximum coefficient ratio over the local tridiagonal systems:
+!!
+!!          q = max_i 2*max(|a_i|,|c_i|)/|b_i|
+!!
+!!       For q <= 1 and a_{i+1}*c_i > 0 for every adjacent pair, define
+!!
+!!          epsilon = 2/q - 2
+!!          B = 1 / ((m+1)*(1+epsilon/4)^m)
+!!
+!!       The reported PDD error bound is B. Here, m is the local block
+!!       length in the solved direction (m = n2md), and a_i, b_i, and c_i
+!!       are the lower, diagonal, and upper coefficients, respectively.
+!!       This is a theoretical upper bound; the actual PDD error can be
+!!       smaller. If B is below machine precision, the bound guarantees
+!!       that the PDD interface-truncation error is below machine precision
+!!       for these coefficients and this partition. The bound is unavailable
+!!       if either stated condition fails.
+!!
+!!======================================================================
