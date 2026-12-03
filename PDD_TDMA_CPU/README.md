@@ -1,8 +1,8 @@
-# PDD_TDMA (CPU): Multi-dimensional Parallel TDMA Library for Diagonally Dominant Tridiagonal Systems
+# PDD_TDMA (CPU): Parallel TDMA Library for Diagonally Dominant Tridiagonal Systems
 ![](https://img.shields.io/badge/Fortran-Fortran_90-blue.svg)
 [![](https://img.shields.io/badge/docs-passing-green.svg)](https://xccels.github.io/TDMA_PDD)
 ![](https://img.shields.io/badge/license-BSD_3--Clause-blue.svg)
-This library provides multi-dimensional parallel computation of diagonally dominant tridiagonal systems on CPUs, based on the parallel diagonal dominant (PDD) algorithm.
+This library provides parallel computation of diagonally dominant tridiagonal systems on CPUs, based on the parallel diagonal dominant (PDD) algorithm.
 
 The parallel multi-dimensional TDMA for data of size (nx, ny, nz) using npx*npy*npz processors with this library proceeds through the following steps:
 
