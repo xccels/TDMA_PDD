@@ -1,0 +1,215 @@
+!>%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+!!
+!!    GLOBAL VARIABLES/SUBROUTINES FOR THE HOST (CPU)
+!!
+!!%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+module global_host
+
+use m_precision
+implicit none
+integer(i4),  parameter :: Vmaj=2, Vmin=1 !<--version (major,minor)
+character(3), parameter :: Month='Jun'    !<--date of the latest update
+character(4), parameter :: Day='14th'
+integer(i4),  parameter :: Year=2026
+
+!>--MPI/OpenMP/CUDA variables
+integer(i4) :: rank, nprocs
+integer(i4) :: tile_dim                  !<--tile size for CUDA transpose
+integer(i4), allocatable :: igpu(:)      !<--device index
+integer(i4), parameter :: padding=1      !<--2CD-stencil
+integer(i4), parameter :: block_rows=8   !<--sub-threads for CUDA transpose
+
+!>--Validation and time evaluation parameters
+integer(i4) :: dump        !<-- 0: No display, 1: Display computation time
+                           !    -1: Validation mode, 2: Display each stages' computation time
+integer(i4) :: batch_size  !<-- 0: Use batch size optimization method via pre-computation
+                           !    non-zero: Fix batch size for TDMA at that non-zero value
+real(r8), allocatable, dimension(:,:,:) :: t_stage
+real(r8) :: walltime_sum
+
+!>--Constants
+real(r8),    parameter :: pi=dacos(-1.0_r8)
+
+!>--Grid information
+integer(i4) :: n1m, n2m, n3m     	!<--# of grid cells
+integer(i4) :: n1, n2, n3        	!<--# of grid points
+integer(i4) :: n2md              	!<--# of y-dir cells in each device
+integer(i8) :: ncell						!<--# of total cells in each device
+
+!>--Simulation parameters
+integer(i4) :: ntime, ntii, ntif
+
+!>--Mesh variables
+real(r8), allocatable, dimension(:) :: x, y, z        !<--Grid points
+real(r8), allocatable, dimension(:) :: xmp, ymp, zmp  !<--Mid-grid points
+real(r8), allocatable, dimension(:) :: sdx, sdy       !<--Grid spacings
+real(r8), allocatable, dimension(:) :: vdx, vdy       !<--Cell spacings
+real(r8), allocatable, dimension(:) :: ssdx, ssdy     !<--Grid spacing inverse
+real(r8), allocatable, dimension(:) :: vvdx, vvdy     !<--Cell spacing inverse
+real(r8), allocatable, dimension(:) :: hdy, hhdy      !<--(vdy(i) + vdy(i+1)/2 and it's inverse
+real(r8) :: xl, yl, zl                                !<--Domain lengths
+real(r8) :: sdz, sdzi                                 !<--Z-dir grid spacing
+real(r8) :: grid_alpha                                !<--Grid spacing parameter
+
+!>--Index variables
+integer(i4), allocatable, dimension(:) :: jpv, jmv
+integer(i4), allocatable, dimension(:) :: jppv, jmmv
+real(r8),    allocatable, dimension(:) :: fixil, fixiu
+real(r8),    allocatable, dimension(:) :: fixjl, fixju
+
+contains
+!>======================================================================
+!!    CPU global memory allocation
+!!======================================================================
+subroutine malloc_host( i1m, i2m, i3m )
+
+   implicit none
+   integer, intent(in) :: i1m, i2m, i3m
+   integer(i4) :: i1, i2, i3
+
+	n1 = i1m+1
+	n2 = i2m+1
+   n3 = i3m+1
+	n3m = i3m
+
+   !>--Compute required parameters
+   i1 = i1m+1
+   i2 = i2m+1
+   i3 = i3m+1
+   n2md = i2m/nprocs
+   ncell = i1m*n2md*i3m
+
+	!>--Allocate validation and time evaluation parameters
+	allocate( t_stage(3,10,4) )
+	t_stage = 0d0
+	walltime_sum = 0d0
+		
+   !>--Allocate mesh variables
+   allocate( x(i1), y(i2), z(i3) )
+   allocate( xmp(i1m), ymp(i2m), zmp(i3m) )
+   allocate( sdx(i1), sdy(i2), vdx(i1), vdy(i2), hdy(i2) )
+   allocate( ssdx(i1), ssdy(i2), vvdx(i1), vvdy(i2), hhdy(i2) )
+
+   !>--Allocate index variables
+   allocate( jpv(i2) )
+   allocate( jmv(i2) )
+   allocate( jppv(i2) )
+   allocate( jmmv(i2) )
+   allocate( fixil(i1), fixiu(i1) )
+   allocate( fixjl(i2), fixju(i2) )
+
+end subroutine
+
+!>======================================================================
+!!    Free CPU global memory
+!!======================================================================
+subroutine free_host
+
+   implicit none
+
+   !>--Deallocate GPU index (first allocated in read_infile)
+   deallocate( igpu )
+
+	!>--Deallocate validation and time evaluation parameters
+	deallocate( t_stage )
+
+   !>--Deallocate mesh variables
+   deallocate( x, y, z )
+   deallocate( xmp, ymp, zmp )
+   deallocate( sdx, sdy, vdx, vdy, hdy )
+   deallocate( ssdx, ssdy, vvdx, vvdy, hhdy )
+
+   !>--Deallocate index variables
+   deallocate( jpv )
+   deallocate( jmv )
+   deallocate( jppv )
+   deallocate( jmmv )
+   deallocate( fixil, fixiu )
+   deallocate( fixjl, fixju )
+
+end subroutine
+
+!>======================================================================
+!!    Check whether the simulation should shut down.
+!!    The root processor looks for the file 'killtdma'.
+!!    Other processors receive the resulting flag.
+!!    This function should be called by the master omp thread only.
+!!======================================================================
+function check_shutdown() result(done)
+
+   use mpi
+   implicit none
+   logical :: done
+   integer(i4) :: ierr
+
+   if (rank == 0) then
+      call MPI_File_delete('./killtdma',MPI_INFO_NULL,ierr)
+      if (ierr == 0) then
+         done = .true.
+      else  !<--file does not exist
+         done = .false.
+      endif
+   endif
+   call MPI_Bcast(done,1,MPI_LOGICAL,0,MPI_COMM_WORLD,ierr)
+
+end function
+
+!>======================================================================
+!!    MISCELLANEOUS STUFF 
+!!======================================================================
+subroutine dump_version
+
+   implicit none
+   character(len=10) :: dates,times,timezones
+   write(*,*)
+   write(*,'(a)') &
+         ' ******************************************************************'
+   write(*,'(a)') &
+         ' *********************                       **********************'
+   write(*,'(a,i1,a,i1,a)') &
+         ' ******************   Pipelined_TDMA ver. ',Vmaj,'.',Vmin,'   *******************'
+   write(*,'(a,a,a,a,a,i4,a)') &
+         ' ***************   Last revised: ',Month,'. ',Day,'. ',Year,'   ****************'
+   write(*,'(a)') &
+   		' *** Used single-GPU TDMA: manual code based on parallel-Thomas ***'
+	write(*,'(a)') &
+         ' ***                                                            ***'
+   write(*,'(a)') &
+         ' ******************************************************************'
+   write(*,*)
+
+   call date_and_time(dates,times,timezones) 
+   write(*,*) ' Program starting at  ',&
+      times(1:2),':',times(3:4),&
+      ', ',dates(7:8),'/',dates(5:6),'/',dates(1:4)
+   write(*,*)
+
+end subroutine
+
+!>======================================================================
+subroutine dump_solvetime( ntime, walltime )
+
+   implicit none
+   integer(i4), intent(in) :: ntime
+   real(r8), intent(in) :: walltime
+
+	if (ntime /= 1) then
+		walltime_sum = walltime_sum + walltime
+	endif
+
+   print *,&
+   '------------------------------------------------------------------'
+   write(*,'(a,i9,a,f34.6,a)') &
+   ' Time taken for step', ntime, ': ', walltime,' s'
+	if (dump >= 1) then
+		write(*,'(a,f30.6,a)') &
+		' Average time taken for each step: ', walltime_sum/(ntime-1),' s'
+	endif
+   print *,&
+   '------------------------------------------------------------------'
+   print *,''
+
+end subroutine
+
+!>======================================================================
+end module

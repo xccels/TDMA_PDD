@@ -1,0 +1,446 @@
+!>%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+!!
+!!    Tri-Diagonal Matrix Algorithm (TDMA)
+!!       > TRIDIAGONAL MATRIX SOLVE IN Y DIRECTION
+!!
+!!    CONTAINS
+!!       > pipelined_tdma
+!!       	> configure_tdmdiag (configure tridiagonal matrix entry)
+!!       	> update_ccap (save solution of batched TDM system in entire 3D domain)
+!!
+!!%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+module m_tdma
+
+use m_precision
+contains
+
+!>======================================================================
+!!    Solving TDM systems
+!!======================================================================
+subroutine tdma_main
+
+   use global_host, only: rank, nprocs, dump, pi, n1m,n2md,n3m, &
+                          ncell, tile_dim, block_rows, &
+								  t_stage
+   use global_dev, only: d_ccap, d_soln, &
+                         d_a => d_ap, d_b => d_bp, d_c => d_cp, d_rhs => d_dp, &
+                         handle => h_cusparse, NSstream, NSstream_tdma, &
+                         checkstat, checksparse, checkfft
+   use cudafor
+   use cufft
+   use nvtx
+   use mpi
+   use m_batch
+   use m_cusparse_gtsv2
+   use m_ppt
+	use m_pthomas
+   implicit none
+   !----------------------------------------
+   integer(i4) :: i, j, k, idx, ierr
+   real(r8) :: cp, cm1, cm3
+   real(r8) :: rhstop(2)
+   complex(r8) :: crhstop
+   integer(i4) :: kid, kfin, kres
+   real(r8) :: t1, t2, t1a, t2a, t1b, t2b
+   real(r8) :: t_tdma, tmp, t_tdma2 = 0d0
+   integer(i4) :: smem, matsize
+   type(dim3) :: grid, block
+   !----------------------------------------
+   integer(i4) :: id(2,3)
+   integer(i4) :: pos1, pos2, pos3
+   integer(i4) :: padding, matsize1, matsize2, matsize3
+   integer(i4) :: k_length1, k_length2, k_length3
+   !----------------------------------------
+
+   !>--Clock initialization
+   t_tdma=0.
+
+   !>--Batch parameters
+   kfin = kfin_p
+   kres = kres_p
+
+   !>================================================================
+   !!          TRIDIAGONAL MATRIX SOLVE IN Y-DIRECTION
+   !!================================================================
+   t1 = MPI_Wtime()
+   call nvtxStartRange("TDMA",5)
+
+	if (kres == 0) padding = 2
+	if (kres /= 0) padding = 3
+
+	t_tdma2 = 0d0
+   tdmaloop2: do kid=1,kfin+padding
+
+      matsize = n2md*n1m*kbatch_p
+
+		if (kres /= 0 .and. kid == kfin+padding-2) then
+			id(1,[1:3]) = [ kres, kbatch_p, kbatch_p ]
+		elseif (kres /= 0 .and. kid == kfin+padding-1) then
+			id(1,[1:3]) = [ kres, kres, kbatch_p ]
+		elseif (kres /= 0 .and. kid == kfin+padding) then
+			id(1,[1:3]) = [ kres, kres, kres ]
+		else
+			id(1,[1:3]) = [ kbatch_p, kbatch_p, kbatch_p ]
+		endif
+		k_length1 = id(1,1)
+		k_length2 = id(1,2)
+		k_length3 = id(1,3)
+		matsize1 = id(1,1)*n2md*n1m
+		matsize2 = id(1,2)*n2md*n1m
+		matsize3 = id(1,3)*n2md*n1m
+
+		if ( mod(kid,3) == 0 ) then
+			id(2,[1:3]) = [ 0, 2, 1 ]
+		elseif ( mod(kid,3) == 1 ) then
+			id(2,[1:3]) = [ 1, 0, 2 ]
+		elseif ( mod(kid,3) == 2 ) then
+			id(2,[1:3]) = [ 2, 1, 0 ]
+		endif
+		pos1 = id(2,1)*n2md*n1m*kbatch_p
+		pos2 = id(2,2)*n2md*n1m*kbatch_p
+		pos3 = id(2,3)*n2md*n1m*kbatch_p
+		
+      !>-------------------------------------------------------------
+		if(dump == 2) then
+   		call checkstat( cudaStreamSynchronize(NSstream) )
+		  	t1a = MPI_Wtime()
+		endif
+
+      !>--Configure tridiagonal systems
+		if (kid /= kfin+padding-1 .and. kid /= kfin+padding) then
+      	call configure_tdmdiag( d_a(1 + pos1: matsize1 + pos1), &
+											d_b(1 + pos1: matsize1 + pos1), &
+      	                        d_c(1 + pos1: matsize1 + pos1), &
+											d_rhs(1 +			   pos1*2: matsize1*1 + pos1*2), &
+      	                        d_rhs(1 + matsize1 + pos1*2: matsize1*2 + pos1*2), &
+      	                        d_ccap, d_soln, k_length1, kid, n1m, n2md, n3m )
+		endif
+
+		if(dump == 2 .and. kid <= kfin+padding-3) then
+   		call checkstat( cudaStreamSynchronize(NSstream) )
+		  	t2a = MPI_Wtime()
+			t_stage(2,1,1) = t_stage(2,1,1) + t2a - t1a
+			t_stage(2,1,2) = t_stage(2,1,2) + 1d0 
+		endif
+
+      !>-------------------------------------------------------------
+      !>----------------------------------
+      !! Solve of TDMAs with pivoting
+      !!----------------------------------
+      if (nprocs > 1) then
+         !>--Across multiple GPUs
+         call tdma_pipelined( d_a(1 : matsize*3), &
+			  					d_b(1 : matsize*3), &
+                        d_c(1 : matsize*3), &
+								d_rhs(1: matsize*6), &
+                        n2md, n1m, kbatch_p, k_length1, k_length2, k_length3, &
+								padding, kid, kfin )
+		elseif ( kid < kfin+padding-1 ) then
+         !>--In a single GPU
+			if(dump == 2) then
+				call checkstat( cudaStreamSynchronize(NSstream) )
+				t1a = MPI_Wtime()
+			endif
+			grid  = dim3( (n1m + tile_dim - 1)/tile_dim, &
+              			  (k_length1 + tile_dim - 1)/tile_dim, 1 )
+			block = dim3(tile_dim, tile_dim, 1)
+			smem  = 8*((tile_dim+1)*(tile_dim))*8
+			call tdma_pthomas_complexd <<<grid, block, smem, NSstream>>> &
+      							( d_a(1 + pos1: matsize1 + pos1), &
+									  d_b(1 + pos1: matsize1 + pos1), &
+      	                    d_c(1 + pos1: matsize1 + pos1), &
+									  d_rhs(1 +					 pos1*2: matsize1*1 + pos1*2), &
+									  d_rhs(1 + matsize1*1 + pos1*2: matsize1*2 + pos1*2), &
+									  n1m, k_length1, n2md)
+
+   		call checkstat( cudaStreamSynchronize(NSstream) )
+			if(dump == 2 .and. kid <= kfin+padding-3) then
+				call checkstat( cudaStreamSynchronize(NSstream) )
+				t2a = MPI_Wtime()
+				t_stage(2,2,1) = t_stage(2,2,1) + t2a - t1a
+				t_stage(2,2,2) = t_stage(2,2,2) + 1d0 
+			endif
+      endif
+
+      !>-------------------------------------------------------------
+		if(dump == 2) then
+   		call checkstat( cudaStreamSynchronize(NSstream) )
+		  	t1a = MPI_Wtime()
+		endif
+		
+      !>--Update ccap for inverse Fourier transform
+		if ( nprocs > 1 .and. kid /= 1 .and. kid /=2) then
+      	call update_ccap(d_ccap, d_rhs(1 + pos3*2:matsize3*2 + pos3*2), &
+								  n1m, n2md, k_length3, kid-2)
+		endif
+		if ( nprocs == 1 .and. kid /= kfin+padding-1 .and. kid /= kfin+padding) then
+      	call update_ccap(d_ccap, d_rhs(1 + pos1*2:matsize1*2 + pos1*2), &
+								  n1m, n2md, k_length1, kid)
+		endif
+
+		if(dump == 2 .and. kid >= 3 .and. kid /= kfin+padding) then
+   		call checkstat( cudaStreamSynchronize(NSstream) )
+		  	t2a = MPI_Wtime()
+			t_stage(2,5,1) = t_stage(2,5,1) + t2a - t1a
+			t_stage(2,5,2) = t_stage(2,5,2) + 1d0 
+		endif
+      !>-------------------------------------------------------------
+
+   enddo tdmaloop2
+   call checkstat( cudaStreamSynchronize(NSstream) )
+   call checkstat( cudaStreamSynchronize(NSstream_tdma) )
+
+   call nvtxEndRange
+   t2 = MPI_Wtime()
+   t_tdma = (t2-t1)*1000.
+
+   !>================================================================
+   !!        						 Write Data
+   !!================================================================
+	t_stage(2,10,1) = t_stage(2,10,1) + t_tdma
+	t_stage(2,10,2) = t_stage(2,10,2) + 1d0
+	t_stage(2,[1:10],3) = t_stage(2,[1:10],1) / t_stage(2,[1:10],2)
+	t_stage(2,6,3) = sum( t_stage(2,[1:5],3) )
+   if (dump >= 1) then
+      if (rank == 0) then
+      write(*,*) '          ------------ TDMA (instataneous) --------------'
+      write(*,'(10x,a,f15.6,a)') ' TDMA execution time           ', t_tdma,' ms'
+      write(*,*) '          -------------- TDMA (averaged) ----------------'
+      write(*,'(10x,a,f15.6,a)') ' TDMA execution time           ', &
+				t_stage(2,10,3),' ms'
+			if (kfin >= 4) then
+				write(*,'(10x,a,f15.6,a)') ' Single batched TDM system     ', &
+						t_stage(2,9,3)*1000,' ms'
+			endif
+			if (dump == 2) then
+			write(*,*) '          -------------- TDMA (averaged) ----------------'
+			write(*,'(10x,a,f15.6,a)') ' Stage A matrix configuration  ', &
+					t_stage(2,1,3)*1000,' ms'
+			write(*,'(10x,a,f15.6,a)') ' Stage A main                  ', &
+					t_stage(2,2,3)*1000,' ms'
+			write(*,'(10x,a,f15.6,a)') ' Stage B							  ', &
+					t_stage(2,3,3)*1000,' ms'
+			write(*,'(10x,a,f15.6,a)') ' Stage C main				        ', &
+					t_stage(2,4,3)*1000,' ms'
+			write(*,'(10x,a,f15.6,a)') ' Stage C save data             ', &
+					t_stage(2,5,3)*1000,' ms'
+			write(*,'(10x,a,f15.6,a)') ' Total computation time        ', &
+					t_stage(2,6,3)*1000,' ms'
+			write(*,*) ' '
+			write(*,'(10x,a,f15.6,a)') ' Stage A2B (data gathering)    ', &
+					t_stage(2,7,3)*1000,' ms'
+			write(*,'(10x,a,f15.6,a)') ' Stage B2C (data scattering)   ', &
+					t_stage(2,8,3)*1000,' ms'
+			endif
+      endif
+		write(*,*) '          ------------------------------------------------'
+   endif
+
+end subroutine
+
+!>======================================================================
+subroutine configure_tdmdiag &
+( a, b, c, d_real, d_imag, ccap_t, soln_t, nz, kid, n1m, n2md, n3m )
+
+	use global_host, only: rank, nprocs, tile_dim, block_rows
+   use global_dev,  only: hhdy => d_hhdy, vvdy => d_vvdy, &
+                          NSstream, checkstat, &
+                          fixjl => d_fixjl, fixju => d_fixju
+   use m_batch, only: batch => kbatch_p
+   use cudafor
+	use mpi
+   implicit none
+   real(r8), device, intent(inout) :: a(*)				!<--4*nz*n1m*n2md
+   real(r8), device, intent(inout) :: c(*)				!<--4*nz*n1m*n2md
+   real(r8), device, intent(out)   :: b(*)				!<--4*nz*n1m*n2md
+   real(r8), device, intent(out)   :: d_real(*)			!<--nz*n1m*n2md
+   real(r8), device, intent(out)   :: d_imag(*)			!<--nz*n1m*n2md
+   complex(r8), device, intent(inout) :: ccap_t(*)		!<--n2md*n1m*n3m
+   complex(r8), device, intent(inout) :: soln_t(*)		!<--n2md*n1m*n3m
+   integer(i4), intent(in) :: nz, kid, n1m, n2md, n3m
+   !--------------------------------------------------
+   integer(i4) :: smem
+   type(dim3)  :: grid, block
+   !--------------------------------------------------
+   integer(i4) :: i, j, jg, k, kg, idx, idx1, idx2, matsize
+   real(r8) :: fixl, fixu
+   !--------------------------------------------------
+   real(r8) :: t1, t2
+
+	matsize = n1m*n2md*nz
+
+   !>--------------------------
+   !! Left-hand side diagonals
+   !!--------------------------
+   !$cuf kernel do(3) <<<*,*,stream=NSstream>>>
+   do j=1,n2md
+   	do k=1,nz
+      	do i=1,n1m
+            fixl = fixjl(j)
+            fixu = fixju(j)
+            jg = j + n2md*rank
+            idx = i + n1m*(k-1) + n1m*nz*(j-1)
+            a(idx) = hhdy(jg)*vvdy(jg)  *(1.0_r8-fixl)*(1.0_r8-fixu)
+            c(idx) = hhdy(jg)*vvdy(jg+1)*(1.0_r8-fixl)*(1.0_r8-fixu)
+            b(idx) = - ( a(idx) + c(idx) ) & !<-- For non-boundary cells
+							+ fixl+fixu !<-- For Dirichlet B.C.
+         enddo
+      enddo
+   enddo
+
+   !>-------------------------------------
+   !! Right-hand side diagonals (complex)
+   !!-------------------------------------
+   grid  = dim3(n2md/tile_dim, n1m/tile_dim, nz)
+	block = dim3(tile_dim, block_rows, 1)
+	smem  = 2*((tile_dim+1)*(tile_dim))*8
+
+   call configure_tdmdiag_rhs<<<grid, block, smem, NSstream>>> &
+        ( d_real, d_imag, ccap_t, n1m, n2md, nz, kid, batch, tile_dim)
+
+   !>-------------------------------------
+   !! Dirichlet B.C. (right-hand side)
+   !!-------------------------------------
+   if (rank == 0) then
+		!$cuf kernel do(2) <<<*,*,stream=NSstream>>>
+		do k=1,nz
+			do i=1,n1m
+					j = 1
+					kg = k + batch*(kid-1)
+					idx1  = i + n1m*(k-1) + n1m*nz*(j-1)
+					idx2  = j + n2md*(i-1) + n2md*n1m*(kg-1)
+            	d_real(idx1) = real ( soln_t(idx2) )
+					d_imag(idx1) = 0
+			enddo
+		enddo
+	endif
+   if (rank == nprocs-1) then
+		!$cuf kernel do(2) <<<*,*,stream=NSstream>>>
+		do k=1,nz
+			do i=1,n1m
+					j = n2md
+					kg = k + batch*(kid-1)
+					idx1  = i + n1m*(k-1) + n1m*nz*(j-1)
+					idx2  = j + n2md*(i-1) + n2md*n1m*(kg-1)
+            	d_real(idx1) = real ( soln_t(idx2) )
+					d_imag(idx1) = 0
+			enddo
+		enddo
+	endif
+
+end subroutine
+
+!>======================================================================
+attributes(global) subroutine configure_tdmdiag_rhs &
+( d_real, d_imag, ccap_t, n1m, n2md, nz, kid, batch, tile_dim)
+
+   use global_host, only: block_rows
+   implicit none
+   real(r8),    device, intent(out) :: d_real(*) !<--ikj
+   real(r8),    device, intent(out) :: d_imag(*) !<--ikj
+   complex(r8), device, intent(in)  :: ccap_t(*) !<--jik
+   integer(i4), value, intent(in) :: n1m, n2md, nz
+   integer(i4), value, intent(in) :: kid, batch, tile_dim
+   !-------------------------------------------------------
+   real(r8), shared :: tile_r(tile_dim+1,tile_dim)
+   real(r8), shared :: tile_i(tile_dim+1,tile_dim)
+   integer(i4) :: x, y, zloc, zglb, j, tid
+   complex(r8) :: val
+   !-------------------------------------------------------
+
+   y = (blockIdx%x-1)*tile_dim + threadIdx%x
+   x = (blockIdx%y-1)*tile_dim + threadIdx%y
+	zloc = blockIdx%z
+	zglb = zloc + batch*(kid-1)
+
+   do j = 0, tile_dim-1, block_rows
+		tid = y + n2md*(x+j-1) + n2md*n1m*(zglb-1)
+		val = ccap_t(tid)
+		tile_r(threadIdx%x, threadIdx%y+j) = real(val)
+		tile_i(threadIdx%x, threadIdx%y+j) = aimag(val)
+   enddo
+
+   call syncthreads()
+
+   y = (blockIdx%x-1)*tile_dim + threadIdx%y
+   x = (blockIdx%y-1)*tile_dim + threadIdx%x
+
+   do j = 0, tile_dim-1, block_rows
+		tid = x + n1m*(zloc-1) + nz*n1m*(y+j-1)
+	   d_real(tid) = tile_r(threadIdx%y+j, threadIdx%x)
+      d_imag(tid) = tile_i(threadIdx%y+j, threadIdx%x)
+   enddo
+
+end subroutine
+
+!>======================================================================
+subroutine update_ccap( ccap_t, rhs, n1m, n2md, nz, kid )
+
+	use global_host, only: tile_dim, block_rows
+   use global_dev, only: NSstream
+   use m_batch,    only: batch => kbatch_p
+   use cudafor
+   implicit none
+
+   complex(r8), device, intent(inout) :: ccap_t(*)
+   real(r8),    device, intent(in)    :: rhs(*)
+   !--------------------------------------------------
+   integer(i4), intent(in) :: n1m, n2md, nz, kid
+   !--------------------------------------------------
+   integer(i4) :: smem
+   type(dim3)  :: grid, block
+   !--------------------------------------------------
+
+   grid  = dim3(n1m/tile_dim, n2md/tile_dim, nz)
+	block = dim3(tile_dim, block_rows, 1)
+	smem  = 2*((tile_dim+1)*(tile_dim))*8
+
+   call update_ccap_kernel<<<grid, block, smem, NSstream>>> &
+        ( ccap_t, rhs, n1m, n2md, nz, kid, batch, tile_dim )
+
+end subroutine 
+
+!>======================================================================
+attributes(global) subroutine update_ccap_kernel &
+( ccap_t, rhs, n1m, n2md, nz, kid, batch, tile_dim )
+
+   use global_host, only: block_rows
+   implicit none
+   complex(r8), device, intent(inout) :: ccap_t(*)
+   real(r8),    device, intent(in)    :: rhs(*)
+   integer(i4), value, intent(in) :: n1m, n2md, nz
+   integer(i4), value, intent(in) :: kid, batch, tile_dim
+   !-------------------------------------------------------
+   real(r8), shared :: tile_r(tile_dim+1, tile_dim)
+   real(r8), shared :: tile_i(tile_dim+1, tile_dim)
+   integer(i4) :: x, y, zloc, zglb, j, tid, matsize
+   !-------------------------------------------------------
+
+   matsize = n2md*n1m*nz
+
+   x = (blockIdx%x-1)*tile_dim + threadIdx%x
+   y = (blockIdx%y-1)*tile_dim + threadIdx%y
+	zloc = blockIdx%z
+
+   do j = 0, tile_dim-1, block_rows
+		tid = x + n1m*(zloc-1) + nz*n1m*(y+j-1)
+		tile_r(threadIdx%x, threadIdx%y+j) = rhs(tid)
+		tile_i(threadIdx%x, threadIdx%y+j) = rhs(tid+matsize)
+   enddo
+
+   call syncthreads()
+
+   x = (blockIdx%x-1)*tile_dim + threadIdx%y
+   y = (blockIdx%y-1)*tile_dim + threadIdx%x
+	zglb = zloc + batch*(kid-1)
+
+   do j = 0, tile_dim-1, block_rows
+		tid = y + n2md*(x+j-1) + n2md*n1m*(zglb-1)
+      ccap_t(tid) = dcmplx( tile_r(threadIdx%y+j, threadIdx%x), &
+									 tile_i(threadIdx%y+j, threadIdx%x) )
+   enddo
+
+end subroutine
+!>==============================================================================
+
+end module

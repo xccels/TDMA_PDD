@@ -1,0 +1,377 @@
+!>%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+!!
+!!    Tri-Diagonal Matrix Algorithm (TDMA)
+!!       > TRIDIAGONAL MATRIX SOLVE IN Y DIRECTION
+!!       > Compute within a gpu using paralle Thomas algorithm
+!!
+!!    CONTAINS
+!!       > pipelined_tdma
+!!       	> tdma_pthomas_complexd (solve Ax=d with complex value d)
+!!       	> tdma_pthomas_complexd_stageA (stage A in pipelined_tdma)
+!!
+!!%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+module m_pthomas
+
+use m_precision
+contains
+
+!>==============================================================================
+!> This kernel is adapted from PaScaL_TDMA.
+!>
+!> This kernel solves the tridiagonal system
+!>
+!>        A x = d
+!>
+!> where d is complex-valued and A is a real-valued tridiagonal
+!> coefficient matrix.
+!>
+!> Reference:
+!>   title  = "Parallel and Scalable Library for Tridiagonal Matrix Algorithm"
+!>   author = "Kim, Ki-Ha and Kang, Ji-Hoon and Choi, Jung-Il"
+!>   url    = "https://github.com/MPMC-Lab/PaScaL_TDMA"
+!>   year   = "2019"
+!>==============================================================================
+attributes(global) subroutine tdma_pthomas_complexd(a, b, c, dr, di, n1m, nz, n2md)
+
+    implicit none
+
+    integer, value, intent(in)      :: n1m, nz, n2md
+    double precision, device, intent(in)    :: a(*), b(*)
+    double precision, device, intent(inout) :: c(*), dr(*), di(*)
+    
+    integer :: i, j, k
+    integer :: ti, tk
+    integer :: idx
+    double precision :: r
+
+    double precision, shared :: a1(blockdim%x + 1, blockdim%y)
+    double precision, shared :: b1(blockdim%x + 1, blockdim%y)
+    double precision, shared :: c0(blockdim%x + 1, blockdim%y), c1(blockdim%x + 1, blockdim%y)
+    double precision, shared :: dr0(blockdim%x + 1, blockdim%y), dr1(blockdim%x + 1, blockdim%y)
+    double precision, shared :: di0(blockdim%x + 1, blockdim%y), di1(blockdim%x + 1, blockdim%y)
+
+    ! Global index
+    i = (blockidx%x - 1) * blockdim%x + threadidx%x
+    k = (blockidx%y - 1) * blockdim%y + threadidx%y
+	 if (i > n1m .or. k > nz) return
+
+    ! Local index in block
+    ti = threadidx%x
+    tk = threadidx%y
+
+    ! Using shared memory
+  	 ! First and second indices are for thread IDs
+	 idx = i + n1m*(k-1)
+
+    b1(ti, tk) = b(idx)
+    c1(ti, tk) = c(idx)
+    dr1(ti, tk) = dr(idx)
+    di1(ti, tk) = di(idx)
+
+    dr1(ti, tk) = dr1(ti, tk) / b1(ti, tk)
+    di1(ti, tk) = di1(ti, tk) / b1(ti, tk)
+    c1(ti, tk) = c1(ti, tk) / b1(ti, tk)
+
+    dr(idx) = dr1(ti, tk)
+    di(idx) = di1(ti, tk)
+    c(idx) = c1(ti, tk)
+
+    do j = 2, n2md
+
+        ! Pipeline copy of (j-1)th data using shared memory
+        c0(ti, tk) = c1(ti, tk)
+        dr0(ti, tk) = dr1(ti, tk)
+        di0(ti, tk) = di1(ti, tk)
+
+        ! Load j-th data from global memory
+		  idx = i + n1m*(k-1) + n1m*nz*(j-1)
+
+        a1(ti, tk) = a(idx)
+        b1(ti, tk) = b(idx)
+        c1(ti, tk) = c(idx)
+        dr1(ti, tk) = dr(idx)
+        di1(ti, tk) = di(idx)
+
+        r = 1.0d0 / ( b1(ti, tk) - a1(ti, tk) * c0(ti, tk))
+        dr1(ti, tk) = r * (dr1(ti, tk) - a1(ti, tk) * dr0(ti, tk))
+        di1(ti, tk) = r * (di1(ti, tk) - a1(ti, tk) * di0(ti, tk))
+        c1(ti, tk) = r * c1(ti, tk)
+
+        ! Save updated j-th data to global memory
+        dr(idx) = dr1(ti,tk)
+        di(idx) = di1(ti,tk)
+        c(idx) = c1(ti,tk)
+
+    enddo
+
+    do j = n2md - 1, 1, -1
+		  idx = i + n1m*(k-1) + n1m*nz*(j-1)
+
+        c0(ti, tk) = c(idx)
+        dr0(ti, tk) = dr(idx)
+        di0(ti, tk) = di(idx)
+
+        dr0(ti, tk) = dr0(ti, tk) - c0(ti, tk) * dr1(ti, tk)
+        di0(ti, tk) = di0(ti, tk) - c0(ti, tk) * di1(ti, tk)
+
+        dr1(ti, tk) = dr0(ti, tk)
+        di1(ti, tk) = di0(ti, tk)
+
+        dr(idx) = dr0(ti, tk)
+        di(idx) = di0(ti, tk)
+    enddo
+
+end subroutine 
+
+!>==============================================================================
+!> This kernel is adapted from PaScaL_TDMA.
+!>
+!> This kernel solves the tridiagonal system
+!>
+!>        A x = d
+!>
+!> where d is real-valued and A is a real-valued tridiagonal
+!> coefficient matrix.
+!>
+!> Reference:
+!>   title  = "Parallel and Scalable Library for Tridiagonal Matrix Algorithm"
+!>   author = "Kim, Ki-Ha and Kang, Ji-Hoon and Choi, Jung-Il"
+!>   url    = "https://github.com/MPMC-Lab/PaScaL_TDMA"
+!>   year   = "2019"
+!>==============================================================================
+attributes(global) subroutine tdma_pthomas_reald(a, b, c, dr, n1m, nz, n2md)
+
+    implicit none
+
+    integer, value, intent(in)      :: n1m, nz, n2md
+    double precision, device, intent(in)    :: a(*), b(*)
+    double precision, device, intent(inout) :: c(*), dr(*)
+    
+    integer :: i, j, k
+    integer :: ti, tk
+    integer :: idx
+    double precision :: r
+
+    double precision, shared :: a1(blockdim%x + 1, blockdim%y)
+    double precision, shared :: b1(blockdim%x + 1, blockdim%y)
+    double precision, shared :: c0(blockdim%x + 1, blockdim%y), c1(blockdim%x + 1, blockdim%y)
+    double precision, shared :: dr0(blockdim%x + 1, blockdim%y), dr1(blockdim%x + 1, blockdim%y)
+
+    ! Global index
+    i = (blockidx%x - 1) * blockdim%x + threadidx%x
+    k = (blockidx%y - 1) * blockdim%y + threadidx%y
+	 if (i > n1m .or. k > nz) return
+
+    ! Local index in block
+    ti = threadidx%x
+    tk = threadidx%y
+
+    ! Using shared memory
+  	 ! First and second indices are for thread IDs
+	 idx = i + n1m*(k-1)
+
+    b1(ti, tk) = b(idx)
+    c1(ti, tk) = c(idx)
+    dr1(ti, tk) = dr(idx)
+
+    dr1(ti, tk) = dr1(ti, tk) / b1(ti, tk)
+    c1(ti, tk) = c1(ti, tk) / b1(ti, tk)
+
+    dr(idx) = dr1(ti, tk)
+    c(idx) = c1(ti, tk)
+
+    do j = 2, n2md
+
+        ! Pipeline copy of (j-1)th data using shared memory
+        c0(ti, tk) = c1(ti, tk)
+        dr0(ti, tk) = dr1(ti, tk)
+
+        ! Load j-th data from global memory
+		  idx = i + n1m*(k-1) + n1m*nz*(j-1)
+
+        a1(ti, tk) = a(idx)
+        b1(ti, tk) = b(idx)
+        c1(ti, tk) = c(idx)
+        dr1(ti, tk) = dr(idx)
+
+        r = 1.0d0 / ( b1(ti, tk) - a1(ti, tk) * c0(ti, tk))
+        dr1(ti, tk) = r * (dr1(ti, tk) - a1(ti, tk) * dr0(ti, tk))
+        c1(ti, tk) = r * c1(ti, tk)
+
+        ! Save updated j-th data to global memory
+        dr(idx) = dr1(ti,tk)
+        c(idx) = c1(ti,tk)
+
+    enddo
+
+    do j = n2md - 1, 1, -1
+		  idx = i + n1m*(k-1) + n1m*nz*(j-1)
+
+        c0(ti, tk) = c(idx)
+        dr0(ti, tk) = dr(idx)
+
+        dr0(ti, tk) = dr0(ti, tk) - c0(ti, tk) * dr1(ti, tk)
+
+        dr1(ti, tk) = dr0(ti, tk)
+
+        dr(idx) = dr0(ti, tk)
+    enddo
+
+end subroutine 
+
+!>==============================================================================
+!> This kernel is adapted from PaScaL_TDMA.
+!>
+!> This kernel solves the tridiagonal systems
+!>
+!>        A [x, Y] = [d, VP]
+!>
+!> that arise in Stage A of the PPT method (Sun et al., 1989).
+!> Here, d is complex-valued, whereas A is a real-valued tridiagonal
+!> coefficient matrix. The matrix VP has two columns:
+!>
+!>        first column  : [a_1, 0, ..., 0]^T
+!>        second column : [0, 0, ..., c_n]^T
+!>
+!> where n denotes the matrix size. Since VP contains only two nonzero
+!> entries, the solver can solve A Y = VP using a simplified formulation
+!> instead of using a general multiple-right-hand-side TDMA solver.
+!>
+!> The corresponding solution is
+!>
+!>        [x, Y]
+!>
+!> where x satisfies A x = d and Y satisfies A Y = VP. The first and
+!> second columns of Y are stored in the a and c arrays, respectively,
+!> which originally contain the lower and upper diagonals of A.
+!>
+!> The overall structure follows PaScaL_TDMA because its intra-GPU TDMA
+!> solver based on the SPIKE algorithm has a structure similar to the PPT
+!> method when both methods use a parallel Thomas formulation.
+!>
+!> Reference:
+!>   title  = "Parallel and Scalable Library for Tridiagonal Matrix Algorithm"
+!>   author = "Kim, Ki-Ha and Kang, Ji-Hoon and Choi, Jung-Il"
+!>   url    = "https://github.com/MPMC-Lab/PaScaL_TDMA"
+!>   year   = "2019"
+!>==============================================================================
+attributes(global) subroutine tdma_pthomas_complexd_stageA &
+	(a, b, c, dr, di, n1m, nz, n2md)
+
+    implicit none
+
+    integer, value, intent(in)      :: n1m, nz, n2md
+    double precision, device, intent(inout) :: a(*), c(*)
+    double precision, device, intent(in)    :: b(*)
+    double precision, device, intent(inout) :: dr(*), di(*)
+
+    ! Temporary variables for computation
+    integer :: i, j, k
+    integer :: ti, tj, tk
+    integer :: idx
+    double precision :: r
+
+    ! Block shared memory for pipeline copy
+    double precision, shared :: a1(blockdim%x+1, blockdim%y), a0(blockdim%x+1, blockdim%y)
+    double precision, shared :: b1(blockdim%x+1, blockdim%y), b0(blockdim%x+1, blockdim%y)
+    double precision, shared :: c1(blockdim%x+1, blockdim%y), c0(blockdim%x+1, blockdim%y)
+    double precision, shared :: dr1(blockdim%x+1, blockdim%y), dr0(blockdim%x+1, blockdim%y)
+    double precision, shared :: di1(blockdim%x+1, blockdim%y), di0(blockdim%x+1, blockdim%y)
+    double precision, shared :: r0(blockdim%x+1, blockdim%y)
+
+    ! Global index
+    j = (blockidx%x-1) * blockdim%x + threadidx%x
+    k = (blockidx%y-1) * blockdim%y + threadidx%y
+	 if (j > n1m .or. k > nz) return
+
+    ! Local index in block
+    tj = threadidx%x
+    tk = threadidx%y
+
+    ! The modified Thomas algorithm : elimination of lower diagonal elements. 
+    ! First & second indices indicate a number of independent many tridiagonal systems for parallezation.
+    ! Third index indicates a row number in a partitioned tridiagonal system .
+  	 ! Therefore, first & second indices are for thread IDs.
+    ! The modified Thomas algorithm : elimination of lower diagonal elements. 
+	 idx = j + n1m*(k-1)
+
+    a1(tj, tk)  = a(idx)
+    b1(tj, tk)  = b(idx)
+    c1(tj, tk)  = c(idx)
+    dr1(tj, tk) = dr(idx)
+    di1(tj, tk) = di(idx)
+
+    a1(tj, tk)  = a1(tj, tk) / b1(tj, tk)
+    c1(tj, tk)  = c1(tj, tk) / b1(tj, tk)
+    dr1(tj, tk) = dr1(tj, tk) / b1(tj, tk)
+    di1(tj, tk) = di1(tj, tk) / b1(tj, tk)
+
+    a(idx)  = a1(tj, tk)
+    c(idx)  = c1(tj, tk)
+    dr(idx) = dr1(tj, tk)
+    di(idx) = di1(tj, tk)
+
+    do i = 2, n2md
+
+        ! Pipeline copy of (i-1)th data using shared memory
+        a0(tj, tk) = a1(tj, tk)
+        c0(tj, tk) = c1(tj, tk)
+        dr0(tj, tk) = dr1(tj, tk)
+        di0(tj, tk) = di1(tj, tk)
+
+        ! Load i-th data from global memory
+		  idx = j + n1m*(k-1) + n1m*nz*(i-1)
+		  
+        a1(tj, tk) = a(idx)
+        b1(tj, tk) = b(idx)
+        c1(tj, tk) = c(idx)
+        dr1(tj, tk) = dr(idx)
+        di1(tj, tk) = di(idx)
+
+        r0(tj, tk)  =  1.0d0 / (b1(tj, tk) - a1(tj, tk) * c0(tj, tk))
+        dr1(tj, tk) =  r0(tj, tk) * (dr1(tj, tk) - a1(tj, tk) * dr0(tj, tk))
+        di1(tj, tk) =  r0(tj, tk) * (di1(tj, tk) - a1(tj, tk) * di0(tj, tk))
+        a1(tj, tk)  = -r0(tj, tk) * a1(tj, tk) * a0(tj, tk)
+        c1(tj, tk)  =  r0(tj, tk) * c1(tj, tk)
+
+        ! Save updated i-th data to global memory
+        a(idx) = a1(tj, tk)
+        c(idx) = c1(tj, tk)
+        dr(idx) = dr1(tj, tk)
+        di(idx) = di1(tj, tk)
+
+    enddo
+
+    ! The modified Thomas algorithm : elimination of upper diagonal elements.
+    do i = n2md-1, 1, -1
+
+        ! Load i-th data from global memory
+	 	  idx = j + n1m*(k-1) + n1m*nz*(i-1)
+        a0(tj, tk) = a(idx)
+        c0(tj, tk) = c(idx)
+        dr0(tj, tk) = dr(idx)
+        di0(tj, tk) = di(idx)
+
+        dr0(tj, tk) =  dr0(tj, tk) - c0(tj, tk)*dr1(tj, tk)
+        di0(tj, tk) =  di0(tj, tk) - c0(tj, tk)*di1(tj, tk)
+        a0(tj, tk)  =  a0(tj, tk)  - c0(tj, tk)*a1(tj, tk)
+        c0(tj, tk)  =  - c0(tj, tk)*c1(tj, tk)
+
+        ! Pipeline copy of updated i-th data using shared memory
+        a1(tj, tk) = a0(tj, tk)
+        c1(tj, tk) = c0(tj, tk)
+        dr1(tj, tk) = dr0(tj, tk)
+        di1(tj, tk) = di0(tj, tk)
+
+        ! Save updated data to global memory
+        a(idx) = a0(tj, tk)
+        c(idx) = c0(tj, tk)
+        dr(idx) = dr0(tj, tk)
+        di(idx) = di0(tj, tk)
+
+    enddo
+
+end subroutine
+!>======================================================================
+
+end module

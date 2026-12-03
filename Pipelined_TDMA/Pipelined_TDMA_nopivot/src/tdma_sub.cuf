@@ -1,0 +1,622 @@
+!>%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+!!
+!!    SUBROUTINES FOR AN ITERATION OF THE PIPELINED TMDA
+!!
+!!    BASE PARALLEL TDMA: PARALLEL PARTITION (PPT) ALGORITHM
+!!    	REFERENCE: SUN et al. (1989; ICS PROCEEDINGS)
+!!    GPU IMPLEMENTATION
+!!    	REFERENCE: Ha et al. (2021; Comput. Phys. Commun.)
+!!    USING EVEN DISTRIBUTION STRATEGY for reduced TDM matrix
+!!    	REFERENCE: Kim et al. (2021; Comput. Phys. Commun.)
+!!		PIPELINING OF SOVLING TDM SYSTEM IS USED
+!!
+!!%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+module m_ppt
+
+use m_precision
+contains
+!>======================================================================
+subroutine tdma_pipelined( a, b, c, rhs, n2md, n1m, kbatch_p, nz1, nz2, nz3, &
+	  						padding, kid, kfin)
+
+   use iso_c_binding
+   use global_host, only: rank, nprocs, dump, t_stage, tile_dim
+   use global_dev, only: handle => h_cusparse, NSstream, NSstream_tdma, &
+                         za, zb, zc, zd, checkstat, checksparse
+   use cudafor
+	use mpi
+   use m_cusparse_gtsv2
+	use m_pthomas
+   implicit none
+   real(r8), dimension(*), device, intent(inout) :: a, b, c
+   real(r8), dimension(*), device, intent(inout) :: rhs
+   integer(i4),                    intent(in) :: n2md, n1m, kbatch_p
+   integer(i4),                    intent(in) :: nz1, nz2, nz3 
+   integer(i4),                    intent(in) :: padding, kid, kfin
+   !----------------------------------------------------------
+   type(dim3) :: grid, block
+   integer(i4) :: i, j, k, idx, ntile, smem, matsize, tile_n2m
+   !----------------------------------------------------------
+   integer(i4) :: id(3)
+   integer(i4) :: pos1, pos2, pos3
+   integer(i4) :: matsize1, matsize2, matsize3
+   integer(i4) :: bufsize_gather, bufsize_scatter
+   !----------------------------------------------------------
+	integer(i4) :: ierr, algo
+   !----------------------------------------------------------
+   real(r8) :: t1,t2,t1a,t2a
+   !----------------------------------------------------------
+
+	t_stage(2,10,3) = t_stage(2,10,3) + 1
+
+   matsize  = n2md*n1m*kbatch_p
+   matsize1 = n2md*n1m*nz1
+   matsize2 = n2md*n1m*nz2
+   matsize3 = n2md*n1m*nz3
+
+	bufsize_gather  = 8*n1m*kbatch_p
+	bufsize_scatter = 4*n1m*kbatch_p
+
+	if ( mod(kid,3) == 0 ) then
+		id = [ 0, 2, 1 ]
+	elseif ( mod(kid,3) == 1 ) then
+		id = [ 1, 0, 2 ]
+	elseif ( mod(kid,3) == 2 ) then
+		id = [ 2, 1, 0 ]
+	endif
+	pos1 = id(1)*matsize
+	pos2 = id(2)*matsize
+	pos3 = id(3)*matsize
+
+	!>----------------------------------------------------------------------------------
+   if(dump == 2) then
+      call checkstat( cudaStreamSynchronize(NSstream) )
+      t1 = MPI_Wtime()
+   endif
+
+	if (kid /= kfin+padding-1 .and. kid /= kfin+padding) then
+
+		!>--Step 3. Solve for tildeX and Y (AY=V) on each processor
+		grid  = dim3( (n1m + tile_dim - 1)/tile_dim, &
+           			  (nz1 + tile_dim - 1)/tile_dim, 1 )
+		block = dim3(tile_dim, tile_dim, 1)
+		smem  = 11*((tile_dim+1)*(tile_dim))*8
+		call tdma_pthomas_complexd_stageA <<<grid, block, smem, NSstream>>> ( &
+								  a(1 + pos1: matsize1 + pos1), &
+								  b(1 + pos1: matsize1 + pos1), &
+								  c(1 + pos1: matsize1 + pos1), &
+								  rhs(    		  1 + pos1*2: matsize1*1 + pos1*2), &
+								  rhs(matsize1*1+1 + pos1*2: matsize1*2 + pos1*2), &
+								  n1m, nz1, n2md)
+
+		!>--Step 4_pre. Send tildeX(1,m), v(1,m), w(1,m) to all processors
+			call ppt_gather_pre( rhs( 1 + pos1*2 : matsize1*2 + pos1*2 ), &
+								  			  a(1 + pos1: matsize1 + pos1), &
+								  			  c(1 + pos1: matsize1 + pos1), &
+											  n2md, n1m, nz1, id(1), bufsize_gather )
+
+	endif
+
+   if(dump == 2 .and. kid <= kfin+padding-3 .and. t_stage(2,10,3)>2 ) then
+      call checkstat( cudaStreamSynchronize(NSstream) )
+      t2 = MPI_Wtime()
+      t_stage(2,2,1) = t_stage(2,2,1) + t2 - t1
+      t_stage(2,2,2) = t_stage(2,2,2) + 1d0
+   endif
+
+	!>----------------------------------------------------------------------------------
+	!>-- Wait for the MPI_Scatter to complete
+	if (kid /= 1 .and. kid /= kfin+padding) then
+		!>--Step 4. Send tildeX(1,m), v(1,m), w(1,m) to all processors
+		t1 = MPI_Wtime()	
+		call ppt_gather_main( n2md, n1m, nz2, id(2), bufsize_gather )
+		if(dump == 2 .and. kid /= 1 .and. kid <= kfin+padding-2 .and. t_stage(2,10,3)>2) then
+			t2 = MPI_Wtime()
+			t_stage(2,7,1) = t_stage(2,7,1) + t2 - t1
+			t_stage(2,7,2) = t_stage(2,7,2) + 1d0
+		endif
+	endif
+
+   call checkstat( cudaStreamSynchronize(NSstream_tdma) )
+		
+	!>----------------------------------------------------------------------------------
+   if(dump == 2) then
+      call checkstat( cudaStreamSynchronize(NSstream_tdma) )
+      t1 = MPI_Wtime()
+   endif
+
+	if (kid /= 1 .and. kid /= kfin+padding) then
+		!>--Step 4_post. Send tildeX(1,m), v(1,m), w(1,m) to all processors
+		call ppt_gather_post( n1m, nz2, id(2), bufsize_gather )
+
+		!>--Step 5. Configure the Z matrix
+		call ppt_configure_zmat( n1m, nz2 )
+
+   	!>--Step 6. Invert the Z matrix for y
+   	call ppt_solve_zmat( za, zb, zc, zd, n1m, nz2 )
+
+   	!>--Step 7_pre. Scatter y
+   	call ppt_scatter_pre( rhs( 1 + pos2*2 : matsize2*2 + pos2*2 ), &
+								  	 a(1 + pos2: matsize1 + pos2), &
+								  	 c(1 + pos2: matsize1 + pos2), &
+   	                      zd, n2md, n1m, nz2, id(2), bufsize_scatter )
+	endif
+
+   if(dump == 2 .and. kid >=2 .and. kid <= kfin+padding-2 .and. t_stage(2,10,3)>2) then
+      call checkstat( cudaStreamSynchronize(NSstream_tdma) )
+      t2 = MPI_Wtime()
+      t_stage(2,3,1) = t_stage(2,3,1) + t2 - t1
+      t_stage(2,3,2) = t_stage(2,3,2) + 1d0
+   endif
+
+	!>----------------------------------------------------------------------------------
+	!>-- Wait for the MPI_Gather to complete
+	if (kid /= 1 .and. kid /= 2) then
+   	!>--Step 7. Scatter y
+		t1 = MPI_Wtime()	
+   	call ppt_scatter_main( n2md, n1m, nz3, id(3), bufsize_scatter )
+		if(dump == 2 .and. kid >=3 .and. kid <= kfin+padding-1 .and. t_stage(2,10,3)>2) then
+			t2 = MPI_Wtime()
+			t_stage(2,8,1) = t_stage(2,8,1) + t2 - t1
+			t_stage(2,8,2) = t_stage(2,8,2) + 1d0
+		endif
+	endif
+
+   call checkstat( cudaStreamSynchronize(NSstream) )
+
+	!>--Calculate entire time
+	t2 = MPI_Wtime()
+	if (rank == 0 .and. dump >= 1) then
+		if(kid >= 4 .and. kid <= kfin+padding-3) then
+			t_stage(2,9,1) = t_stage(2,9,1) + t2 - t_stage(2,9,4) 
+			t_stage(2,9,2) = t_stage(2,9,2) + 1d0 
+		endif
+		write(*,*) "          --------------- TDMA (one cycle) ---------------"
+      write(*,'(10x,a,f15.6,a)') " Single batched system         ",(t2 - t_stage(2,9,4))*1000," ms"
+		write(*,*) "          ------------------------------------------------"
+		t_stage(2,9,4) = t2
+	endif
+
+	!>----------------------------------------------------------------------------------
+   if(dump == 2) then
+      call checkstat( cudaStreamSynchronize(NSstream) )
+      t1 = MPI_Wtime()
+   endif
+
+	if (kid /= 1 .and. kid /= 2) then
+   	!>--Step 8. Compute deltaX and thereby RHS
+		call ppt_compute_finalx( rhs(1 + pos3*2 : matsize3*2 + pos3*2), &
+                         		 a(1 + pos3 : matsize3 + pos3), &
+                         		 c(1 + pos3 : matsize3 + pos3), &
+                         		 n2md, n1m, nz3, kid, kfin, id(3), bufsize_scatter)
+	endif
+
+   if(dump == 2 .and. kid >= 3 .and.  kid <= kfin+padding-1 .and. t_stage(2,10,3)>2) then
+      call checkstat( cudaStreamSynchronize(NSstream) )
+      t2 = MPI_Wtime()
+      t_stage(2,4,1) = t_stage(2,4,1) + t2 - t1
+      t_stage(2,4,2) = t_stage(2,4,2) + 1d0
+   endif
+
+	!>----------------------------------------------------------------------------------
+
+end subroutine
+
+!>======================================================================
+!!    CONFIGURE THE V MATRIX - CORNER ELEMENTS v, w (STEP1 OF PPT)
+!!======================================================================
+Attributes(global) &
+subroutine ppt_configure_vmat( Vv, Vw, a, c, n2md, n1m, nz )
+
+   implicit none
+   real(r8), dimension(*), intent(out) :: Vv, Vw
+   real(r8), dimension(*), intent(in)  :: a, c
+   integer(i4), value, intent(in) :: n2md, n1m, nz
+   integer(i4) :: i, j, k, idx
+
+   i = threadIdx%x + blockDim%x*(blockIdx%x-1)
+   k = blockIdx%y
+   j = blockIdx%z
+   idx  = i + n1m*(k-1) + n1m*nz*(j-1)
+
+   if (j<=n2md) then
+      if (j==1) then
+         Vv(idx) = a(idx)
+         Vw(idx) = 0.0_r8
+      elseif (j==n2md) then
+         Vv(idx) = 0.0_r8
+         Vw(idx) = c(idx)
+      else
+         Vv(idx) = 0.0_r8
+         Vw(idx) = 0.0_r8
+      endif
+   endif
+
+end subroutine
+
+!>======================================================================
+!!    CREATE THE Z MATRIX ON THE ROOT PROCESSOR (STEP4 OF PPT)
+!!======================================================================
+subroutine ppt_gather_pre( rhs, yv, yw, n2md, n1m, nz, id, bufsize  )
+
+   use global_host, only: rank, nprocs
+   use global_dev, only: checkstat, sbuf_xvw, rbuf_xvw, &
+                         v1, vm, w1, wm, tx1, txm, NSstream
+   use cudafor
+   use mpi
+   implicit none
+   real(r8), device, intent(in)  :: rhs(*)    !<--n2md*n1m*nz*2
+   real(r8), device, intent(in)  :: yv(*)     !<--n2md*n1m*nz
+   real(r8), device, intent(in)  :: yw(*)     !<--n2md*n1m*nz
+   integer(i4), intent(in) :: n2md, n1m, nz
+   integer(i4), intent(in) :: id, bufsize
+   !-----------------------------------------
+   integer(i4) :: i, k, p, idx1, idx2, matsize
+   integer(i4) :: buf_pos
+   !-----------------------------------------
+
+   matsize = n2md*n1m*nz
+	buf_pos = id*bufsize
+
+   !>-----------------------------
+   !! Pack data for communication
+   !!-----------------------------
+   !$cuf kernel do(2) <<<*,*,stream=NSstream>>>
+   do i=1,n1m
+   	do k=1,nz
+   		idx1  = i + n1m*(k-1)
+   		idx2  = i + n1m*(k-1) + n1m*nz*(n2md-1)
+         sbuf_xvw(1+8*(k-1)+8*nz*(i-1)+ buf_pos) = rhs(idx1)          !<--x1_real
+         sbuf_xvw(2+8*(k-1)+8*nz*(i-1)+ buf_pos) = rhs(idx1+matsize)  !<--x1_imag
+         sbuf_xvw(3+8*(k-1)+8*nz*(i-1)+ buf_pos) = rhs(idx2)          !<--xm_real
+         sbuf_xvw(4+8*(k-1)+8*nz*(i-1)+ buf_pos) = rhs(idx2+matsize)  !<--xm_imag
+         sbuf_xvw(5+8*(k-1)+8*nz*(i-1)+ buf_pos) = yv(idx1)           !<--v1
+         sbuf_xvw(6+8*(k-1)+8*nz*(i-1)+ buf_pos) = yw(idx1)           !<--w1
+         sbuf_xvw(7+8*(k-1)+8*nz*(i-1)+ buf_pos) = yv(idx2)           !<--vm
+         sbuf_xvw(8+8*(k-1)+8*nz*(i-1)+ buf_pos) = yw(idx2)           !<--wm
+      enddo
+   enddo
+
+end subroutine
+
+!>======================================================================
+!!    CREATE THE Z MATRIX ON THE ROOT PROCESSOR (STEP4 OF PPT)
+!!======================================================================
+subroutine ppt_gather_main( n2md, n1m, nz, id, bufsize )
+
+   use global_host, only: rank, nprocs
+   use global_dev, only: checkstat, sbuf_xvw, rbuf_xvw
+   use cudafor
+   use mpi
+   implicit none
+   integer(i4), intent(in) :: n2md, n1m, nz
+   integer(i4), intent(in) :: id, bufsize
+   !-----------------------------------------
+   integer(i4) :: p, ierr
+   integer(i4) :: buf_pos
+   !-----------------------------------------
+
+	buf_pos = id*bufsize
+
+   !>--------------------------
+   !! Collective communication
+   !!--------------------------
+   call MPI_Alltoall( sbuf_xvw(1 + buf_pos :bufsize + buf_pos), 8*nz*n1m/nprocs, MPI_DOUBLE_PRECISION, &
+                  	 rbuf_xvw(1 + buf_pos :bufsize + buf_pos), 8*nz*n1m/nprocs, MPI_DOUBLE_PRECISION, &
+                  	 MPI_COMM_WORLD, ierr)
+
+end subroutine
+
+!>======================================================================
+!!    CREATE THE Z MATRIX ON THE ROOT PROCESSOR (STEP4 OF PPT)
+!!======================================================================
+subroutine ppt_gather_post( n1m, nz, id, bufsize )
+
+   use global_host, only: rank, nprocs
+   use global_dev, only: checkstat, sbuf_xvw, rbuf_xvw, &
+                         v1, vm, w1, wm, tx1, txm, NSstream_tdma
+   use cudafor
+   use mpi
+   implicit none
+   integer(i4), intent(in) :: n1m, nz
+   integer(i4), intent(in) :: id, bufsize
+   !-----------------------------------------
+   integer(i4) :: i, k, p, idx
+   integer(i4) :: buf_pos
+   !-----------------------------------------
+
+	buf_pos = id*bufsize
+
+   !>-------------------------
+   !! Transpose received data
+   !!-------------------------
+   !$cuf kernel do(3) <<<*,(*,1,1),stream=NSstream_tdma>>>
+  	do p=1,nprocs
+      do i=1,n1m/nprocs
+  			do k=1,nz
+            idx = 8*(k-1) + 8*nz*(i-1) + 8*nz*n1m/nprocs*(p-1) + buf_pos
+            tx1(k,i,p,1) = rbuf_xvw(1+idx)
+            tx1(k,i,p,2) = rbuf_xvw(2+idx)
+            txm(k,i,p,1) = rbuf_xvw(3+idx)
+            txm(k,i,p,2) = rbuf_xvw(4+idx)
+            v1(k,i,p) = rbuf_xvw(5+idx)
+            w1(k,i,p) = rbuf_xvw(6+idx)
+            vm(k,i,p) = rbuf_xvw(7+idx)
+            wm(k,i,p) = rbuf_xvw(8+idx)
+         enddo
+      enddo
+   enddo
+
+end subroutine
+
+!>======================================================================
+!!    CONFIGURE THE TRIDIAGONAL Z MATRIX (STEP5 OF PPT)
+!!======================================================================
+subroutine ppt_configure_zmat( n1m, nz )
+
+   use global_host, only: nprocs
+   use global_dev, only: checkstat, za, zb, zc, zd, &
+                         v1, vm, w1, wm, tx1, txm, NSstream_tdma
+   use cudafor
+   implicit none
+   integer(i4), intent(in) :: n1m, nz
+   !-----------------------------------------
+   integer(i4) :: i, k, p, idx1, idx2, matsize
+   !-----------------------------------------
+
+   matsize = 2*(nprocs-1)*n1m/nprocs*nz
+
+   !$cuf kernel do(3) <<<*,*,stream=NSstream_tdma>>>
+   do p=0,nprocs-2
+      do i=1,n1m/nprocs
+   		do k=1,nz
+            idx1 = k + nz*(i-1) + nz*n1m/nprocs*(2*p)
+            idx2 = k + nz*(i-1) + nz*n1m/nprocs*(2*p+1)
+            !>odd
+            za(idx1) = vm(k,i,p+1)
+            zb(idx1) = wm(k,i,p+1)
+            zc(idx1) = 1.0_r8
+            zd(idx1) = txm(k,i,p+1,1)
+            za(idx1 + matsize) = vm(k,i,p+1)
+            zb(idx1 + matsize) = wm(k,i,p+1)
+            zc(idx1 + matsize) = 1.0_r8
+            zd(idx1 + matsize) = txm(k,i,p+1,2)
+            !>even
+            za(idx2) = 1.0_r8
+            zb(idx2) = v1(k,i,p+2)
+            zc(idx2) = w1(k,i,p+2)
+            zd(idx2) = tx1(k,i,p+2,1)
+            za(idx2 + matsize) = 1.0_r8
+            zb(idx2 + matsize) = v1(k,i,p+2)
+            zc(idx2 + matsize) = w1(k,i,p+2)
+            zd(idx2 + matsize) = tx1(k,i,p+2,2)
+         enddo
+      enddo
+   enddo
+
+end subroutine
+
+!>======================================================================
+!!    SOLVE THE TRIDIAGONAL Z MATRIX (STEP6 OF PPT)
+!!======================================================================
+subroutine ppt_solve_zmat( za, zb, zc, zd, n1m, nz )
+
+   use global_host, only: rank, nprocs, tile_dim
+   use global_dev, only: handle => h_cusparse_tdma, checksparse, NSstream_tdma, checkstat
+   use m_cusparse_gtsv2
+   use mpi
+	use cudafor
+	use m_pthomas
+   implicit none
+   real(r8), dimension(*), device, intent(in) :: za,zb,zc
+   real(r8), dimension(*), device, intent(inout) :: zd
+   integer(i4), intent(in) :: n1m, nz
+   !-----------------------------------------------------
+   integer(i4) :: i, j, k, ierr, idx1, idx2, matsize, algo
+   real(r8) :: det, b1, b2, c1, a2, d1r, d1i, d2r, d2i
+   !-----------------------------------------------------
+   integer(i4) :: smem
+   type(dim3) :: grid, block
+   !-----------------------------------------------------
+
+   matsize = 2*(nprocs-1)*n1m/nprocs*nz
+	algo = 1
+
+   if (nprocs >= 3) then
+		grid  = dim3( (nz + tile_dim - 1)/tile_dim, &
+           			  (n1m/nprocs + tile_dim - 1)/tile_dim, 1 )
+		block = dim3(tile_dim, tile_dim, 1)
+		smem  = 8*((tile_dim+1)*(tile_dim))*8
+		call tdma_pthomas_complexd <<<grid, block, smem, NSstream_tdma>>> &
+   							( za( 1 : matsize ), &
+                          zb( 1 : matsize ), &
+                          zc( 1 : matsize ), &
+                          zd( 1 : matsize ), &
+                          zd( matsize+1 : matsize*2 ), &
+								  nz, n1m/nprocs, 2*(nprocs-1))
+
+   elseif (nprocs == 2) then
+      !$cuf kernel do(2) <<<*,*,stream=NSstream_tdma>>>
+      do k=1,nz
+         do i=1,n1m/nprocs
+            idx1 = k + nz*(i-1)
+            idx2 = k + nz*(i-1) + nz*n1m/nprocs
+            a2 = za(idx2)
+            b1 = zb(idx1)
+            b2 = zb(idx2)
+            c1 = zc(idx1)
+            d1r = zd(idx1)
+            d2r = zd(idx2)
+            d1i = zd(idx1+matsize)
+            d2i = zd(idx2+matsize)
+            !>--Analytic formula for inversion of a 2x2 matrix
+            det = 1.d0 / (b1*b2 - c1*a2)
+            zd(idx1) = det*( b2*d1r - c1*d2r )
+            zd(idx2) = det*( -a2*d1r + b1*d2r )
+            zd(idx1+matsize) = det*( b2*d1i - c1*d2i )
+            zd(idx2+matsize) = det*( -a2*d1i + b1*d2i )
+         enddo
+      enddo
+   else
+      if (rank == 0) write(*,'(a,i0,/)') &
+         ' ERROR PPT: INVALID NPROCS=',nprocs
+      call MPI_Abort(MPI_COMM_WORLD,15,ierr)
+   endif
+
+end subroutine
+
+!>======================================================================
+!!    COMPUTE THE FINAL SOLUTION (STEP7 OF PPT)
+!!======================================================================
+subroutine ppt_scatter_pre( x, v, w, y, n2md, n1m, nz, id, bufsize )
+
+   use global_host, only: rank, nprocs
+   use global_dev, only: checkstat, sbuf_zy, rbuf_zy, &
+                         NSstream_tdma
+   use cudafor
+   use mpi
+   implicit none
+   real(r8), device, intent(inout) :: x(*)
+   real(r8), device, intent(in)    :: v(*)
+   real(r8), device, intent(in)    :: w(*)
+   real(r8), device, intent(in)    :: y(*)
+   integer(i4), intent(in) :: n2md, n1m, nz
+   integer(i4), intent(in) :: id, bufsize
+   !--------------------------------------------------
+   integer(i4) :: i, j, k, p, idx1, idx2, idx3, matsize, ierr
+   integer(i4) :: buf_pos
+   !--------------------------------------------------
+
+	buf_pos = id*bufsize
+
+   !>------------------
+   !! Configure y1, y2
+   !!------------------
+   matsize = 2*(nprocs-1)*n1m/nprocs*nz
+
+   p = 1
+      !$cuf kernel do(2) <<<*,*,stream=NSstream_tdma>>>
+      do i=1,n1m/nprocs
+      	do k=1,nz
+            idx1 = k + nz*(i-1) + nz*n1m/nprocs*(2*(p-1)-1)
+            idx2 = k + nz*(i-1) + nz*n1m/nprocs*(2*(p-1)+1-1)
+            idx3 = 4*(k-1) + 4*nz*(i-1) + buf_pos
+            sbuf_zy(1 + idx3 + 4*n1m/nprocs*nz*(p-1)) = 0.0_r8                        !<--y1r
+            sbuf_zy(2 + idx3 + 4*n1m/nprocs*nz*(p-1)) = 0.0_r8                        !<--y1i
+            sbuf_zy(3 + idx3 + 4*n1m/nprocs*nz*(p-1)) = y(idx2)            !<--y2r
+            sbuf_zy(4 + idx3 + 4*n1m/nprocs*nz*(p-1)) = y(idx2 + matsize)  !<--y2i
+         enddo
+      enddo
+   p = nprocs
+      !$cuf kernel do(2) <<<*,*,stream=NSstream_tdma>>>
+      do i=1,n1m/nprocs
+      	do k=1,nz
+            idx1 = k + nz*(i-1) + nz*n1m/nprocs*(2*(p-1)-1)
+            idx2 = k + nz*(i-1) + nz*n1m/nprocs*(2*(p-1)+1-1)
+            idx3 = 4*(k-1) + 4*nz*(i-1) + buf_pos
+            sbuf_zy(1 + idx3 + 4*n1m/nprocs*nz*(p-1)) = y(idx1)
+            sbuf_zy(2 + idx3 + 4*n1m/nprocs*nz*(p-1)) = y(idx1 + matsize)
+            sbuf_zy(3 + idx3 + 4*n1m/nprocs*nz*(p-1)) = 0.0_r8
+            sbuf_zy(4 + idx3 + 4*n1m/nprocs*nz*(p-1)) = 0.0_r8
+         enddo
+      enddo
+   !$cuf kernel do(3) <<<*,(*,1,1),stream=NSstream_tdma>>>
+   do p=2,nprocs-1
+      do i=1,n1m/nprocs
+   	   do k=1,nz
+            idx1 = k + nz*(i-1) + nz*n1m/nprocs*(2*(p-1)-1)
+            idx2 = k + nz*(i-1) + nz*n1m/nprocs*(2*(p-1)+1-1)
+            idx3 = 4*(k-1) + 4*nz*(i-1) + buf_pos
+            sbuf_zy(1 + idx3 + 4*n1m/nprocs*nz*(p-1)) = y(idx1)
+            sbuf_zy(2 + idx3 + 4*n1m/nprocs*nz*(p-1)) = y(idx1 + matsize)
+            sbuf_zy(3 + idx3 + 4*n1m/nprocs*nz*(p-1)) = y(idx2)
+            sbuf_zy(4 + idx3 + 4*n1m/nprocs*nz*(p-1)) = y(idx2 + matsize)
+         enddo
+      enddo
+   enddo
+
+end subroutine
+
+!>======================================================================
+!!    COMPUTE THE FINAL SOLUTION (STEP7 OF PPT)
+!!======================================================================
+subroutine ppt_scatter_main( n2md, n1m, nz, id, bufsize )
+
+   use global_host, only: rank, nprocs
+   use global_dev, only: checkstat, sbuf_zy, rbuf_zy, &
+                         NSstream
+   use cudafor
+   use mpi
+   implicit none
+   integer(i4), intent(in) :: n2md, n1m, nz
+   integer(i4), intent(in) :: id, bufsize
+   !--------------------------------------------------
+   integer(i4) :: i, j, k, p, idx, idx2, matsize, ierr
+   integer(i4) :: buf_pos
+   !--------------------------------------------------
+
+	buf_pos = id*bufsize
+
+   !>------------------
+   !! Configure y1, y2
+   !!------------------
+   matsize = 2*(nprocs-1)*n1m*nz
+
+   !>--------------
+   !! Scatter data
+   !!--------------
+   call MPI_Alltoall( sbuf_zy(1 + buf_pos : bufsize + buf_pos), 4*nz*n1m/nprocs, MPI_DOUBLE_PRECISION, &
+                  	 rbuf_zy(1 + buf_pos : bufsize + buf_pos), 4*nz*n1m/nprocs, MPI_DOUBLE_PRECISION, &
+                  	 MPI_COMM_WORLD, ierr)
+
+end subroutine
+
+!>======================================================================
+!!    COMPUTE THE FINAL SOLUTION (STEP7 OF PPT)
+!!======================================================================
+subroutine ppt_compute_finalx( x, v, w, n2md, n1m, nz, &
+												kid, kfin, id, bufsize  )
+
+   use global_host, only: rank, nprocs
+   use global_dev, only: checkstat, sbuf_zy, rbuf_zy, &
+                         NSstream 
+   use cudafor
+   use mpi
+   implicit none
+   real(r8), device, intent(inout) :: x(*)
+   real(r8), device, intent(in)    :: v(*)
+   real(r8), device, intent(in)    :: w(*)
+   integer(i4), intent(in) :: n2md, n1m, nz
+   integer(i4), intent(in) :: kid, kfin
+   integer(i4), intent(in) :: id, bufsize
+   !--------------------------------------------------
+   integer(i4) :: i, j, k, p, idx, idx2, matsize, ierr
+   integer(i4) :: buf_pos
+   !--------------------------------------------------
+
+	buf_pos = id*bufsize
+
+   !>--------------------------
+   !! Compute X = tildeX - Y*y
+   !!--------------------------
+   matsize = n2md*n1m*nz
+
+	!$cuf kernel do(3) <<<*,(*,*,1),stream=NSstream>>>
+	do j=1,n2md
+		do k=1,nz
+			do i=1,n1m
+            idx = i + n1m*(k-1) + nz*n1m*(j-1)
+				idx2 = 4*(k-1) + 4*nz*(i-1) + buf_pos
+				x(idx) = x(idx) &
+						 - v(idx)*rbuf_zy(1 + idx2) - w(idx)*rbuf_zy(3 + idx2)    !<--real
+				x(idx + matsize) = x(idx + matsize) &
+						 - v(idx)*rbuf_zy(2 + idx2) - w(idx)*rbuf_zy(4 + idx2)    !<--imag
+			enddo
+		enddo
+	enddo
+
+
+end subroutine
+!>======================================================================
+
+end module

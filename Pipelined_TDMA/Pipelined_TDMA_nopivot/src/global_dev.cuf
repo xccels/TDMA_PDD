@@ -1,0 +1,395 @@
+!>%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+!!
+!!    GLOBAL VARIABLES/SUBROUTINES FOR THE DEVICE (GPU)
+!!
+!!%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+module global_dev
+
+use cudafor
+use cusparse
+use m_precision
+implicit none
+
+!>--RHS variables
+real(r8), pointer,     device :: d_rhsu(:)
+real(r8), pointer,     device :: d_rhsv(:)
+real(r8), pointer,     device :: d_rhsw(:)
+real(r8), allocatable, device :: d_rk3xo(:,:,:)
+real(r8), allocatable, device :: d_rk3yo(:,:,:)
+real(r8), allocatable, device :: d_rk3zo(:,:,:)
+complex(r8), allocatable, device, target :: d_ccap(:), d_soln(:)
+
+!>--Mesh variables
+real(r8), allocatable, dimension(:), device :: d_xmp, d_ymp, d_zmp
+real(r8), allocatable, dimension(:), device :: d_ssdx, d_vvdx
+real(r8), allocatable, dimension(:), device :: d_ssdy, d_vvdy, d_hhdy
+real(r8), allocatable, dimension(:), device :: d_sdx , d_vdx 
+real(r8), allocatable, dimension(:), device :: d_sdy , d_vdy, d_hdy
+real(r8), allocatable,               device :: d_sdz , d_sdzi
+
+!>--Index variables
+integer(i4), allocatable, dimension(:), device :: d_jpv, d_jmv
+real(r8),    allocatable, dimension(:), device :: d_fixil, d_fixiu
+real(r8),    allocatable, dimension(:), device :: d_fixjl, d_fixju
+
+!>--CUDA streams
+integer(kind=cuda_stream_kind) :: NSstream
+integer(kind=cuda_stream_kind) :: NSstream_tdma
+integer(kind=cuda_stream_kind) :: D2Hstream
+integer(kind=cuda_stream_kind) :: H2Dstream
+
+!>--CUSPARSE handles
+type(cusparseHandle) :: h_cusparse
+type(cusparseHandle) :: h_cusparse_tdma
+
+!>--Workspace for the TDMA solver
+real(r8), allocatable, dimension(:),   device, target :: nswork
+real(r8), pointer,     dimension(:),   device :: d_ap, d_bp, d_cp, d_dp
+real(r8), pointer,     dimension(:),   device :: d_ap2, d_bp2, d_cp2
+
+!>--PPT stuff
+real(r8), pointer, dimension(:,:,:),   device :: v1, vm, w1, wm
+real(r8), pointer, dimension(:,:,:,:), device :: tX1, tXm
+real(r8), pointer, dimension(:),       device :: sbuf_xvw
+real(r8), pointer, dimension(:),       device :: rbuf_xvw
+real(r8), pointer, dimension(:),       device :: sbuf_zy
+real(r8), pointer, dimension(:),       device :: rbuf_zy
+real(r8), pointer, dimension(:,:,:),   device :: ppt_y1, ppt_y2
+real(r8), pointer, dimension(:),       device :: za, zb, zc, zd
+
+contains
+!>======================================================================
+!!    GPU global memory allocation
+!!======================================================================
+subroutine malloc_device
+
+   use iso_c_binding
+   use global_host, only: rank, nprocs, n1m, n2md, n3m, n1, n2, n3, n2m, &
+                          ncell, padding
+   use cudafor
+   use cufft
+   use mpi
+   use m_batch
+   use m_cusparse_gtsv2
+   implicit none
+   type(c_devptr) :: cptr
+   integer(i8) :: disp
+   integer(i4) :: i, k, ierr
+
+
+   write(*,'(a,i2.2,a)') ' rank[', rank, ']: Malloc Device...'
+
+   allocate( d_ccap(n2md*n1m*n3m) )
+   allocate( d_soln(n2md*n1m*n3m) )
+	d_ccap = 0d0
+	d_soln = 0d0
+
+   !>--Inlet/outlet boundary values ** local scope **
+
+   !>--Index variables
+   allocate( d_jpv(n2), d_jmv(n2) )
+   allocate( d_fixil(n1), d_fixiu(n1) )
+   allocate( d_fixjl(n2md), d_fixju(n2md) ) !<--local scope (size n2md)
+
+   !>--Mesh variables
+   allocate( d_xmp(n1m), d_ymp(n2m), d_zmp(n3m) )
+   allocate( d_ssdx(n1), d_vvdx(n1) )
+   allocate( d_ssdy(n2), d_vvdy(n2), d_hhdy(n2) )
+   allocate( d_sdx(n1),  d_vdx(n1) )
+   allocate( d_sdy(n2),  d_vdy(n2), d_hdy(n2) )
+   allocate( d_sdz, d_sdzi )
+
+   !>--Create streams
+   call checkstat( cudaStreamCreate(NSstream) )
+   call checkstat( cudaStreamCreate(NSstream_tdma) )
+   call checkstat( cudaStreamCreate(D2Hstream) )
+   call checkstat( cudaStreamCreate(H2Dstream) )
+
+   !>--Initialize CUSPARSE library handles
+   call checksparse( cusparseCreate(h_cusparse) )
+   call checksparse( cusparseSetStream(h_cusparse,NSstream) )
+   call checksparse( cusparseCreate(h_cusparse_tdma) )
+   call checksparse( cusparseSetStream(h_cusparse_tdma,NSstream_tdma) )
+
+   !>--MPI stuff
+   call mpi_cache
+
+   if (rank == 0) print *
+   call MPI_Barrier(MPI_COMM_WORLD, ierr)
+
+   !>---------------------------------------
+   !! Find the optimal batch size for gtsv2
+   !!---------------------------------------
+   call get_best_batch( h_cusparse, NSstream )
+
+   !>----------------------------------------
+   !! Workspace for the TDMA solver
+   !!----------------------------------------
+   allocate( nswork(workbufsize_max) )
+
+	disp = 0
+	cptr = c_devloc( nswork(1+disp) )
+	call c_f_pointer( cptr, buffer_pthomasmanual_tdma, [bufsize_tdma] )
+	disp = bufsize_tdma
+	cptr = c_devloc( nswork(1+disp) )
+	call c_f_pointer( cptr, buffer_pthomasmanual_tdma_zmat, [bufsize_tdma_zmat] )
+
+   !>--Tridiagonal matrix system variables
+	disp = bufsize_tdma + bufsize_tdma_zmat
+   cptr = c_devloc( nswork(1+disp) )
+   call c_f_pointer( cptr, d_ap, [n2md*n1m*kbatch_p*3] )
+   disp = disp + n2md*n1m*kbatch_p*3
+   cptr = c_devloc( nswork(1+disp) )
+   call c_f_pointer( cptr, d_bp, [n2md*n1m*kbatch_p*3] )
+   disp = disp + n2md*n1m*kbatch_p*3
+   cptr = c_devloc( nswork(1+disp) )
+   call c_f_pointer( cptr, d_cp, [n2md*n1m*kbatch_p*3] )
+   disp = disp + n2md*n1m*kbatch_p*3
+   cptr = c_devloc( nswork(1+disp) )
+   call c_f_pointer( cptr, d_dp, [n2md*n1m*kbatch_p*2*3] )
+   !>--TDMA variables
+   disp = disp + n2md*n1m*kbatch_p*2*3
+   cptr = c_devloc( nswork(1+disp) )
+   call c_f_pointer( cptr, v1, [kbatch_p,n1m/nprocs,nprocs] )
+   disp = disp + nprocs*n1m/nprocs*kbatch_p
+   cptr = c_devloc( nswork(1+disp) )
+   call c_f_pointer( cptr, vm, [kbatch_p,n1m/nprocs,nprocs] )
+   disp = disp + nprocs*n1m/nprocs*kbatch_p
+   cptr = c_devloc( nswork(1+disp) )
+   call c_f_pointer( cptr, w1, [kbatch_p,n1m/nprocs,nprocs] )
+   disp = disp + nprocs*n1m/nprocs*kbatch_p
+   cptr = c_devloc( nswork(1+disp) )
+   call c_f_pointer( cptr, wm, [kbatch_p,n1m/nprocs,nprocs] )
+   disp = disp + nprocs*n1m/nprocs*kbatch_p
+   cptr = c_devloc( nswork(1+disp) )
+   call c_f_pointer( cptr, tx1, [kbatch_p,n1m/nprocs,nprocs,2] )
+   disp = disp + nprocs*n1m/nprocs*kbatch_p*2
+   cptr = c_devloc( nswork(1+disp) )
+   call c_f_pointer( cptr, txm, [kbatch_p,n1m/nprocs,nprocs,2] )
+   !>------------ buf_xvw ------------
+   !! (1) (2) (3) (4) (5) (6) (7) (8)
+   !! x1r x1i xmr xmi  v1  w1  vm  wm
+   !!---------------------------------
+   disp = disp + nprocs*n1m/nprocs*kbatch_p*2
+   cptr = c_devloc( nswork(1+disp) )
+   call c_f_pointer( cptr, sbuf_xvw, [3*8*n1m*kbatch_p] )
+   disp = disp + 3*8*n1m*kbatch_p
+   cptr = c_devloc( nswork(1+disp) )
+   call c_f_pointer( cptr, rbuf_xvw, [3*8*n1m*kbatch_p] )
+   disp = disp + 3*8*n1m*kbatch_p
+   cptr = c_devloc( nswork(1+disp) )
+   call c_f_pointer( cptr, sbuf_zy, [3*n1m*kbatch_p*4] )   !<--y1r,y1i,y2r,y2i
+   disp = disp + 3*n1m*kbatch_p*4
+   cptr = c_devloc( nswork(1+disp) )
+   call c_f_pointer( cptr, rbuf_zy, [3*n1m*kbatch_p*4] )
+   disp = disp + 3*n1m*kbatch_p*4
+   cptr = c_devloc( nswork(1+disp) )
+   call c_f_pointer( cptr, ppt_y1, [n1m,kbatch_p,3] )
+   disp = disp + n1m*kbatch_p*3
+   cptr = c_devloc( nswork(1+disp) )
+   call c_f_pointer( cptr, ppt_y2, [n1m,kbatch_p,3] )
+   if (nprocs > 1) then
+      disp = disp + n1m*kbatch_p*3
+      cptr = c_devloc( nswork(1+disp) )
+      call c_f_pointer( cptr, za, [2*(nprocs-1)*n1m/nprocs*kbatch_p*2] )
+      disp = disp + 2*(nprocs-1)*n1m/nprocs*kbatch_p*2
+      cptr = c_devloc( nswork(1+disp) )
+      call c_f_pointer( cptr, zb, [2*(nprocs-1)*n1m/nprocs*kbatch_p*2] )
+      disp = disp + 2*(nprocs-1)*n1m/nprocs*kbatch_p*2
+      cptr = c_devloc( nswork(1+disp) )
+      call c_f_pointer( cptr, zc, [2*(nprocs-1)*n1m/nprocs*kbatch_p*2] )
+      disp = disp + 2*(nprocs-1)*n1m/nprocs*kbatch_p*2
+      cptr = c_devloc( nswork(1+disp) )
+      call c_f_pointer( cptr, zd, [2*(nprocs-1)*n1m/nprocs*kbatch_p*2] )
+   endif
+
+   call MPI_Barrier(MPI_COMM_WORLD, ierr)
+   if (rank == 0) print *
+
+end subroutine
+
+!>======================================================================
+!!    Free GPU global memory
+!!======================================================================
+subroutine free_device
+
+   use global_host, only: rank, nprocs
+   use cufft
+   use m_cusparse_gtsv2
+   implicit none
+
+   write(*,'(a,i2.2,a)') ' rank[', rank, ']: Free Device...'
+
+   !>--RHS variables
+   deallocate( d_ccap, d_soln )
+
+   !>--Index variables
+   deallocate( d_jpv, d_jmv )
+   deallocate( d_fixil, d_fixiu )
+   deallocate( d_fixjl, d_fixju )
+
+   !>--Mesh variables
+   deallocate( d_xmp, d_ymp, d_zmp )
+   deallocate( d_ssdx, d_vvdx )
+   deallocate( d_ssdy, d_vvdy, d_hhdy )
+   deallocate( d_sdx, d_vdx )
+   deallocate( d_sdy, d_vdy, d_hdy )
+   deallocate( d_sdz, d_sdzi )
+
+   !>--Destroy streams
+   call checkstat( cudaStreamDestroy(NSstream)  )
+   call checkstat( cudaStreamDestroy(NSstream_tdma)  )
+   call checkstat( cudaStreamDestroy(D2Hstream) )
+   call checkstat( cudaStreamDestroy(H2Dstream) )
+
+   !>--Destroy library handles
+   call checksparse( cusparseDestroy(h_cusparse) )
+   call checksparse( cusparseDestroy(h_cusparse_tdma) )
+
+   !>--Workspace for the TDMA solver
+   deallocate( nswork ) 
+
+   if (rank == 0) print *
+
+end subroutine
+
+!>======================================================================
+!!    Copy global memory from CPU -> GPU
+!!======================================================================
+subroutine copy_host2dev
+
+   use global_host
+   use mpi
+   implicit none
+   integer(i4) :: j, k, ierr
+   real(r8) :: t1, t2
+
+   call MPI_Barrier(MPI_COMM_WORLD,ierr)
+   t1 = MPI_Wtime()
+   if (rank == 0) print *,'Copying H -> D...'
+
+   !>--Mesh variables
+   d_xmp = xmp; d_ymp = ymp; d_zmp = zmp;
+   d_ssdx = ssdx; d_vvdx = vvdx
+   d_ssdy = ssdy; d_vvdy = vvdy; d_hhdy = hhdy
+   d_sdx = sdx;   d_vdx = vdx
+   d_sdy = sdy;   d_vdy = vdy; d_hdy = hdy
+   d_sdz = sdz;   d_sdzi = sdzi
+
+   !>--Index variables
+   d_jpv = jpv;   d_jmv = jmv
+
+   t2 = MPI_Wtime()
+   if (rank == 0) then
+      write(*,'(3x,a,f0.6,a)') '- Time taken =  ',t2-t1,' s'
+      print *
+   endif
+
+end subroutine
+
+!>======================================================================
+subroutine set_smem
+
+   use cudafor
+   call checkstat( cudaDeviceSetCacheConfig(cudaFuncCachePreferShared) )
+   call checkstat( cudaDeviceSetSharedMemConfig(cudaSharedMemBankSizeEightByte) )
+
+end subroutine
+
+!>======================================================================
+!!    Pre-allocate cache memory used in MPI_Sendrecv and MPI_alltoall
+!!======================================================================
+subroutine mpi_cache
+
+   use global_host, only: rank, nprocs, n1m
+   use mpi
+   implicit none
+   integer(i4) :: ierr
+   integer(i4) :: sRank, rRank
+   real(r8), allocatable, device :: sdummy(:)
+   real(r8), allocatable, device :: rdummy(:)
+
+	!>-- MPI_Sendrev
+   allocate( sdummy(n1m) )
+   allocate( rdummy(n1m) )
+   sRank = modulo(rank-1,nprocs)
+   rRank = modulo(rank+1,nprocs)
+   call MPI_Sendrecv( sdummy, n1m, MPI_DOUBLE_PRECISION, sRank, rank, &
+                      rdummy, n1m, MPI_DOUBLE_PRECISION, rRank, rRank, &
+                      MPI_COMM_WORLD, MPI_STATUS_IGNORE, ierr )
+   deallocate( sdummy )
+   deallocate( rdummy )
+
+end subroutine
+
+!>======================================================================
+!!    Get buffer size for Dgtsv2 when inverting the Z matrix of PPT
+!!======================================================================
+subroutine get_buffersize_zmat( bufsize )
+
+   use iso_c_binding
+   use global_host, only: nprocs, n1m
+   use m_batch, only: kbatch_p
+   use m_cusparse_gtsv2
+   implicit none
+   integer(c_size_t), intent(out) :: bufsize
+
+   call checksparse( cusparseDgtsv2_bufferSizeExt &
+                      ( h_cusparse, 2*(nprocs-1)*n1m*kbatch_p, 2, &
+                        za, zb, zc, zd, 2*(nprocs-1)*n1m*kbatch_p, bufsize ) )
+   call checkstat( cudaStreamSynchronize(NSstream) )
+
+end subroutine
+
+!>======================================================================
+
+!>======================================================================
+!!    MISCELLANEOUS STUFF
+!!======================================================================
+subroutine checkstat(status)
+   use cudafor
+   use mpi
+   implicit none
+   integer(i4), intent(in) :: status
+   integer(i4) :: ierr
+   if (status /= cudaSuccess) then
+      write(0,'(a,i0,a)',advance='no') " CUDA error code ",status,": "
+      write(*,*) cudaGetErrorString(status)
+      call MPI_Abort(MPI_COMM_WORLD,1,ierr)
+   endif
+end subroutine
+subroutine checksparse(status)
+   use cusparse
+   use mpi
+   implicit none
+   integer(i4), intent(in) :: status
+   integer(i4) :: ierr
+   if (status /= CUSPARSE_STATUS_SUCCESS) then
+      write(*,'(a,i0)') " CUSPARSE error code ",status
+      call MPI_Abort(MPI_COMM_WORLD,2,ierr)
+   endif
+end subroutine
+subroutine checkfft(status)
+   use cufft
+   use mpi
+   implicit none
+   integer(i4), intent(in) :: status
+   integer(i4) :: ierr
+   if (status /= CUFFT_SUCCESS) then
+      write(*,'(a,i0)') " CUFFT Error code ",status
+      call MPI_Abort(MPI_COMM_WORLD,3,ierr)
+   endif
+end subroutine
+logical function isnan(dat)
+   implicit none
+   real(r8) :: dat
+   if (dat /= dat) then
+      isnan = .true.
+   else
+      isnan = .false.
+   endif
+   return      
+end
+
+!>======================================================================
+end module

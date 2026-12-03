@@ -1,0 +1,67 @@
+!>%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+!!
+!!    INTERFACE MODULE FOR CUSPARSE GTSV2 FUNCTIONS.
+!!
+!!%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+module m_cusparse_gtsv2
+
+use iso_c_binding
+use m_precision
+implicit none
+integer(c_size_t) :: buffersize_max
+character(c_double), pointer, device :: buffer_pthomasmanual_tdma(:)
+character(c_double), pointer, device :: buffer_pthomasmanual_tdma_zmat(:)
+
+!>======================================================================
+!!    C-interface for gtsv2 functions which are not included
+!!    in the PGI cusparse module (v19.4)
+!!======================================================================
+interface
+
+   function cusparseDgtsvInterleavedBatch_bufferSizeExt_C &
+      (handle, alg, m, dl, d, du, x, batchCount, bufferSizeInBytes) &
+      bind(C, name='cusparseDgtsvInterleavedBatch_bufferSizeExt')
+
+      use iso_c_binding
+      use cudafor
+      use cusparse
+      implicit none
+
+      type(cusparseHandle), value :: handle
+      integer(c_int), value :: alg
+      integer(c_int), value :: m
+      real(c_double), device :: dl(*)
+      real(c_double), device :: d(*)
+      real(c_double), device :: du(*)
+      real(c_double), device :: x(*)
+      integer(c_int), value :: batchCount
+      integer(c_size_t) :: bufferSizeInBytes
+      integer(c_int) :: cusparseDgtsvInterleavedBatch_bufferSizeExt_C
+   end function cusparseDgtsvInterleavedBatch_bufferSizeExt_C
+
+
+   function cusparseDgtsvInterleavedBatch_C &
+      (handle, alg, m, dl, d, du, x, batchCount, pBuffer) &
+      bind(C, name='cusparseDgtsvInterleavedBatch')
+
+      use iso_c_binding
+      use cudafor
+      use cusparse
+      implicit none
+
+      type(cusparseHandle), value :: handle
+      integer(c_int), value :: alg
+      integer(c_int), value :: m
+      real(c_double), device :: dl(*)
+      real(c_double), device :: d(*)
+      real(c_double), device :: du(*)
+      real(c_double), device :: x(*)
+      integer(c_int), value :: batchCount
+      type(c_ptr), value :: pBuffer
+      integer(c_int) :: cusparseDgtsvInterleavedBatch_C
+   end function cusparseDgtsvInterleavedBatch_C
+
+end interface
+
+!>======================================================================
+end module

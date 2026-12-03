@@ -1,0 +1,1023 @@
+!>%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+!!
+!!    SUBROUTINES RELATED TO FINDING THE OPTIMAL BATCH NUMBER.
+!!
+!!    CONTAINS
+!!       > get_best_batch
+!!       > measure_gtsv2_nopivot
+!!       > measure_gtsv2
+!!
+!!%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+module m_batch
+
+use m_precision
+integer(i4) :: kbatch_p, kfin_p, kres_p   !<--TDMA kloop
+integer(i8) :: workbufsize_max
+integer(i8) :: bufsize_tdma   	!<--TDMA kloop
+integer(i8) :: bufsize_tdma_zmat !<--TDMA kloop (for zmat)
+
+contains
+!>======================================================================
+!!    Determine optimal batch sizes for PPT algorithm
+!!======================================================================
+subroutine get_best_batch( handle, NSstream )
+
+   use iso_c_binding
+   use global_host, only: rank, nprocs, n1m, n2md, n3m, &
+	  							  ntif, dump, batch_size
+   use cusparse
+   use cudafor
+   use mpi
+   use m_cusparse_gtsv2, only: buffersize_max, buffer_pthomasmanual_tdma, &
+										 buffer_pthomasmanual_tdma_zmat
+   implicit none
+   type(cusparseHandle), intent(in) :: handle
+   integer(cuda_stream_kind), intent(in) :: NSstream
+   !------------------------------------------------
+   integer(i4), parameter :: MAX_BATCH = 256
+   integer(i4) :: batch, batch_start, batch_end, bat
+   integer(i8) :: total, free0, free1, free2, usage
+   integer(i8) :: memory_alloc, memory_pinned, memory_tot
+   integer(i4) :: istat, ierr
+   integer(i4) :: fin, res, ifin
+   integer(i8) :: worksize
+   integer(i8) :: worksize_list
+   integer(c_size_t) :: bufsize_inbytes
+   integer(c_size_t) :: bufsize_inbytes_zmat
+   integer(c_size_t) :: bufsize_inbytes_tdma
+   integer(c_size_t) :: bufsize_inbytes_tdma_zmat
+   real(r8)    :: t_loc, t_gtsv2
+   real(r8), allocatable, device :: tmpW(:)
+   real(r8), allocatable, device :: tmpA(:)
+   real(r8), allocatable, device :: tmpB(:)
+   real(r8), allocatable, device :: tmpC(:)
+   real(r8), allocatable, device :: tmpD(:)
+   !------------------------------------------------
+
+	!>-- Data declaring after calculating memory usage (0 for TDMA solver)
+	memory_alloc = 0
+	!>-- Memory occupied by pinned memory (0 for TDMA solver)
+	memory_pinned = 0 
+	!>-- Total memory
+	memory_tot = memory_alloc + memory_pinned
+
+   !>--Get information on memory usage
+   istat = cudaMemGetInfo(free0,total)
+   if (rank == 0) then
+      write(*,'(a,f7.3,a,f9.3,a)') &
+         ' Device memory used = ',&
+         (total-free0)/1024.0/1024.0/1024.0, &
+         'GB, free = ',free0/1024.0/1024.0,'MB'
+   endif
+
+   !>===========================================================
+   !!        Determine kbatch_p for the TDMA
+   !!===========================================================
+   t_gtsv2 = huge(0.0_r8)
+   !>-----------------------------------------------------------
+   !! Temporary space required in TDMA (in bytes):
+   !!    > a,b,c:       (n2md*n1m*kbatch) * 8 * 3
+   !!    > rhs:         (n2md*n1m*kbatch*2) * 8 * 3 
+   !!    > buffer_gtsv2
+   !!    > v1,w1,tx1:   (n1m*kbatch*4) * 8
+   !!    > vm,wm,txm:   (n1m*kbatch*4) * 8
+   !!    > sbuf_xvw:    (8*n1m*kbatch) * 8 * 3
+   !!    > rbuf_xvw:    (8*n1m*kbatch) * 8 * 3
+   !!    > sbuf_zy:     (n1m*kbatch*4) * 8 * 3
+   !!    > rbuf_zy:     (n1m*kbatch*4) * 8 * 3
+   !!    > ppt_y1:      (n1m*kbatch*3) * 8
+   !!    > ppt_y2:      (n1m*kbatch*3) * 8
+   !!    > za,zb,zc:    (6*(nprocs-1)*n1m/nprocs*kbatch) * 8
+   !!    > zd:          (2*(nprocs-1)*n1m/nprocs*kbatch*2) * 8
+   !!    > bufZ
+   !! Terminology
+   !!    > batch:       number of tridiagonal system solved in a batch
+   !!    > bat:       	number of tridiagonal system that sharing the same coefficient matrix
+	!!							bat is greater than one for complex-valued systems or multi-GPU cases
+   !!-----------------------------------------------------------
+   if (rank == 0) print *,'Optimizing batch size for the TDMA...'
+
+	!>--Set the range of batch indices for testing
+   ifin = min(n3m/2,MAX_BATCH)
+	if ( ntif >  200 .or.  dump >= 1 ) batch_end = ifin
+	if ( ntif <= 200 .and. dump <= 0 ) batch_end = 5 ! No optimization
+	batch_start = max( (batch_end)/64,1)
+	if ( batch_size /= 0 ) then	
+		batch_start = batch_size
+		batch_end = batch_size
+	endif
+
+   do batch = batch_start,batch_end,batch_start
+
+      !>--Get buffer size required for solving decoupled matrix
+		bufsize_inbytes = 0
+
+      !>--Estimate memory usage
+      worksize = 9_i8*n2md*n1m*batch + n2md*n1m*batch*6_i8 &
+                 + n1m*batch*8_i8 + 3*8_i8*n1m*batch*(1+1) &
+                 + 3*n1m*batch*4_i8*(1+1) + n1m*batch*12_i8 + 10_i8*(nprocs-1)*n1m/nprocs*batch
+      istat = cudaMemGetInfo(free1,total)
+		allocate( tmpW(worksize) )
+      istat = cudaMemGetInfo(free2,total)
+      deallocate( tmpW )
+
+      !>--Get buffer size for inverting the Z matrix in PPT
+      bufsize_inbytes_zmat = 0
+
+		bufsize_inbytes = max(bufsize_inbytes,bufsize_inbytes_zmat)
+      usage = free1 - free2 + bufsize_inbytes 
+		if (rank == 0) write(*,'(a,f9.3,a)') &
+			'free = ',(free0 - usage - memory_tot)/1024.0_real64/1024.0_real64,'MB'
+
+      !>--Check memory capacity
+      if ( usage + memory_tot >= free0 ) then
+         if (rank == 0) write(*,'(a,i0,3x,a)') '  > batch  = ',batch,'out of memory!'
+         exit
+      endif
+
+      !>--Measure computation time to find an optimal batch size
+      fin = n3m/batch
+      res = mod(n3m,batch)
+		if (nprocs /= 1) then 
+			call measure_pthomasmanual_ppt( NSstream, batch, res, 4, 2, &
+              							fin, t_loc )
+		else
+			call measure_pthomasmanual( NSstream, n2md*n1m*batch, n2md*n1m*res, 2, &
+      	           					fin, res, batch, t_loc )
+		endif
+
+      !>--Update parameters
+      if (rank == 0) write(*,'(a,i0,f11.6)') '  > batch  = ',batch,t_loc
+      if (t_loc < t_gtsv2) then
+         t_gtsv2 = t_loc
+         kbatch_p = batch
+         kfin_p = fin
+         kres_p = res
+         worksize_list = worksize
+         bufsize_inbytes_tdma = bufsize_inbytes
+         bufsize_inbytes_tdma_zmat = bufsize_inbytes_zmat
+      endif
+
+   enddo
+
+   !>===========================================================
+   !!                        Save data
+ 	!!===========================================================
+	bufsize_tdma = bufsize_inbytes_tdma/8
+	bufsize_tdma_zmat = bufsize_inbytes_tdma_zmat /8
+	workbufsize_max = worksize_list + bufsize_tdma &
+								 				  + bufsize_tdma_zmat
+								 
+
+   !>===========================================================
+   !!                      Report results
+   !!===========================================================
+   if (rank == 0) then
+      print *,'-----------------------------'
+      write(*,'(4x,a,12x,a)') 'batch','TDMA'
+   endif
+   call MPI_Barrier(MPI_COMM_WORLD,ierr)
+   write(*,'(4x,a,i2.2,a,i13)') &
+      'rank[',rank,']:', kbatch_p
+   call sleep(1)
+   call MPI_Barrier(MPI_COMM_WORLD,ierr)
+   if (rank == 0) then
+      print *,'-----------------------------'
+   endif
+   call MPI_Barrier(MPI_COMM_WORLD,ierr)
+   if (rank == 0) then
+      write(*,'(4x,a,7x,a)') 'memory(MB)','TDMA'
+   endif
+   call MPI_Barrier(MPI_COMM_WORLD,ierr)
+   write(*,'(4x,a,i2.2,a,1F13.1)') &
+      'rank[',rank,']:', (worksize_list + bufsize_tdma &
+								 						 + bufsize_tdma_zmat)*8d0/1024d0/1024d0 
+   call sleep(1)
+   call MPI_Barrier(MPI_COMM_WORLD,ierr)
+   if (rank == 0) then
+      print *,'-----------------------------'
+   endif
+
+   !>===========================================================
+   !!       Make sure all processors hold the same value
+   !!===========================================================
+   call MPI_Bcast(kbatch_p,1,MPI_INTEGER,0,MPI_COMM_WORLD,ierr)
+   call MPI_Bcast(kfin_p,1,MPI_INTEGER,0,MPI_COMM_WORLD,ierr)
+   call MPI_Bcast(kres_p,1,MPI_INTEGER,0,MPI_COMM_WORLD,ierr)
+
+   call MPI_Bcast(buffersize_max,1,MPI_UINT64_T,0,MPI_COMM_WORLD,ierr)
+   call MPI_Bcast(worksize_list,1,MPI_INTEGER8,0,MPI_COMM_WORLD,ierr)
+   call MPI_Bcast(workbufsize_max,1,MPI_INTEGER8,0,MPI_COMM_WORLD,ierr)
+
+   call MPI_Bcast(bufsize_tdma	  ,1,MPI_INTEGER8,0,MPI_COMM_WORLD,ierr)
+   call MPI_Bcast(bufsize_tdma_zmat,1,MPI_INTEGER8,0,MPI_COMM_WORLD,ierr)
+end subroutine
+
+!>======================================================================
+subroutine measure_pthomasmanual &
+( NSstream, mat, rmat, bat, fin, res, batch, t_loc )
+
+   use iso_c_binding
+   use global_host, only: rank, n1m, n2md, nprocs, &
+	  							  n1, n2, n3, n2m, n3m, tile_dim
+   use cusparse
+   use cudafor
+   use mpi
+	use m_pthomas
+   use m_cusparse_gtsv2, only: buffersize_max, buffer_pthomasmanual_tdma, &
+										 buffer_pthomasmanual_tdma_zmat
+   implicit none
+   integer(cuda_stream_kind), intent(in) :: NSstream
+   integer(i4),               intent(in) :: mat, bat
+   integer(i4),               intent(in) :: rmat
+   integer(i4),               intent(in) :: fin, res
+   integer(i4),               intent(in) :: batch
+   real(r8),                  intent(out) :: t_loc
+   !------------------------------------------------
+   real(r8), allocatable, device :: tmpA(:), tmpB(:), tmpC(:)
+   real(r8), allocatable, device :: tmpD(:), tmpE(:)
+   real(r8), allocatable, device :: tmp1(:), tmp2(:), tmp3(:)
+   real(r8), allocatable, device :: tmp4(:), tmp5(:), tmp6(:)
+   complex(r8), allocatable, device :: tmpcA(:)
+   !------------------------------------------------
+   real(r8) :: t1, t2
+   integer(i4) :: trial, ntrial, j, istat
+   !------------------------------------------------
+   integer(i4) :: smem
+   type(dim3) :: grid, gridr, block
+   !----------------------------------------
+
+	!>---------------------------------------------------------------
+   !>--Subroutine for executing standalone TDMA
+
+   !>--Temporary space for InterleavedBatch
+   allocate( tmpA(mat) )
+   allocate( tmpB(mat) )
+   allocate( tmpC(mat) )
+   allocate( tmpD(mat) )
+   allocate( tmpE(mat) )
+
+	!>--InterleavedBatch_pivot
+   ntrial = 3
+	grid   = dim3( (n1m + tile_dim - 1)/tile_dim, &
+        			  (batch + tile_dim - 1)/tile_dim, 1 )
+	gridr  = dim3( (n1m + tile_dim - 1)/tile_dim, &
+        			  (res + tile_dim - 1)/tile_dim, 1 )
+	block = dim3(tile_dim, tile_dim, 1)
+	smem  = 8*((tile_dim+1)*(tile_dim))*8
+
+   istat = cudaStreamSynchronize(NSstream)
+   t1 = MPI_Wtime()
+   do trial=1,ntrial
+		call tdma_pthomas_complexd <<<grid, block, smem, NSstream>>> &
+   							( tmpA(1:mat), &
+   							  tmpB(1:mat), &
+   							  tmpC(1:mat), &
+   							  tmpD(1:mat), &
+   							  tmpE(1:mat), &
+								  n1m, batch, n2md)
+	enddo
+   istat = cudaStreamSynchronize(NSstream)
+   t2 = MPI_Wtime()
+   t_loc = (t2-t1)/ntrial*fin
+
+   istat = cudaStreamSynchronize(NSstream)
+   t1 = MPI_Wtime()
+   do trial=1,ntrial
+      if (res /= 0) then
+		call tdma_pthomas_complexd <<<gridr, block, smem, NSstream>>> &
+   							( tmpA(1:rmat), &
+   							  tmpB(1:rmat), &
+   							  tmpC(1:rmat), &
+   							  tmpD(1:rmat), &
+   							  tmpE(1:rmat), &
+								  n1m, res, n2md)
+      endif
+   enddo
+   istat = cudaStreamSynchronize(NSstream)
+   t2 = MPI_Wtime()
+   t_loc = t_loc + (t2-t1)/ntrial
+
+   deallocate( tmpA )
+   deallocate( tmpB )
+   deallocate( tmpC )
+   deallocate( tmpD )
+   deallocate( tmpE )
+
+	!>---------------------------------------------------------------
+   !>--Subroutine configure_tdmdiag in tdma_main.cuf
+   allocate( tmpA(mat) )
+   allocate( tmpB(mat) )
+   allocate( tmpC(mat) )
+   allocate( tmpD(mat) )
+   allocate( tmpE(mat) )
+   allocate( tmpcA(mat) )
+   allocate( tmp3(n2) ) !<--d_hhdy
+   allocate( tmp4(n2) ) !<--d_vvdy
+   allocate( tmp5(n2md) ) !<--d_fixjl
+   allocate( tmp6(n2md) ) !<--d_fixju
+
+	!>--k_batch
+   istat = cudaStreamSynchronize(NSstream)
+   t1 = MPI_Wtime()
+   do trial=1,ntrial
+		call measure_configure_tdmdiag( &
+								tmpA(1: mat), &
+								tmpB(1: mat), &
+								tmpC(1: mat), &
+								tmpD(1: mat), &
+								tmpE(1: mat), &
+								tmpcA(1: mat), batch, n1m, n2md, n3m, &
+								tmp3, tmp4, tmp5, tmp6, NSstream)
+	enddo
+	istat = cudaStreamSynchronize(NSstream)
+	t2 = MPI_Wtime()  
+	t_loc = t_loc + (t2-t1)/ntrial*fin
+
+	!>--k_res
+	if (res /= 0) then
+		istat = cudaStreamSynchronize(NSstream)
+		t1 = MPI_Wtime()
+		do trial=1,ntrial
+				call measure_configure_tdmdiag( &
+										tmpA(1: rmat), &
+										tmpB(1: rmat), &
+										tmpC(1: rmat), &
+										tmpD(1: rmat), &
+										tmpE(1: rmat), &
+										tmpcA(1: rmat), res, n1m, n2md, n3m, &
+										tmp3, tmp4, tmp5, tmp6, NSstream)
+		enddo
+		istat = cudaStreamSynchronize(NSstream)
+		t2 = MPI_Wtime()  
+		t_loc = t_loc + (t2-t1)/ntrial
+	endif
+
+   deallocate( tmpA )
+   deallocate( tmpB )
+   deallocate( tmpC )
+   deallocate( tmpD )
+   deallocate( tmpE )
+   deallocate( tmpcA )
+   deallocate( tmp3, tmp4, tmp5, tmp6 )
+
+end subroutine
+
+!>======================================================================
+!! Contain TDMA of reduced matrix and communication time of PPT method
+!!======================================================================
+subroutine measure_pthomasmanual_ppt&
+( NSstream, batch, res, bat1, bat2, fin, t_loc )
+
+   use iso_c_binding
+   use global_host, only: rank, n1m, n2md, nprocs, &
+								  n1, n2, n3, n2m, n3m, tile_dim
+   use cusparse
+   use cudafor
+   use mpi
+	use m_pthomas
+   use m_cusparse_gtsv2, only: buffersize_max, buffer_pthomasmanual_tdma, &
+										 buffer_pthomasmanual_tdma_zmat
+   implicit none
+   integer(cuda_stream_kind), intent(in) :: NSstream
+   integer(i4),               intent(in) :: batch, res, bat1, bat2
+   integer(i4),               intent(in) :: fin
+   real(r8),                  intent(out) :: t_loc
+   !------------------------------------------------
+   real(r8), allocatable, device :: tmpA(:), tmpB(:), tmpC(:)
+   real(r8), allocatable, device :: tmpD(:), tmpE(:)
+   real(r8), allocatable, device :: tmp1(:), tmp2(:), tmp3(:)
+   real(r8), allocatable, device :: tmp4(:), tmp5(:), tmp6(:)
+   real(r8) :: v1, v2, v3
+   complex(r8), allocatable, device :: tmpcA(:)
+   integer(i4) :: mat1, rmat1
+   integer(i4) :: mat2, rmat2
+   integer(i4) :: p, ierr
+   !------------------------------------------------
+   real(r8) :: t1, t2
+   real(r8) :: t_decoupled(2), t_reduced(2), t_gather(2), t_scatter(2)
+   real(r8) :: t_configure(2), t_correction(2), t_save(2)
+   real(r8) :: ta(2), tb(2), tc(2), ta2b(2), tb2c(2), t_com
+   integer(i4) :: trial, ntrial, istat, padding
+   integer(i4) :: i, j, k, jg, kg, idx, idx2
+   !------------------------------------------------
+   integer(i4) :: smem
+   type(dim3) :: grid, gridr, block
+   !----------------------------------------
+
+   ntrial = 3
+
+	mat1  = n2md*n1m*batch
+	rmat1 = n2md*n1m*res
+	mat2  = 2*(nprocs-1)*n1m/nprocs*batch
+	rmat2 = 2*(nprocs-1)*n1m/nprocs*res
+
+	!>---------------------------------------------------------------
+   !>--TDMA for decuopled matrix
+   allocate( tmpA(mat1) )
+   allocate( tmpB(mat1) )
+   allocate( tmpC(mat1) )
+   allocate( tmpD(mat1) )
+   allocate( tmpE(mat1) )
+
+	grid  = dim3( (n1m + tile_dim - 1)/tile_dim, &
+        			  (batch + tile_dim - 1)/tile_dim, 1 )
+	gridr = dim3( (n1m + tile_dim - 1)/tile_dim, &
+        			  (res + tile_dim - 1)/tile_dim, 1 )
+	block = dim3(tile_dim, tile_dim, 1)
+	smem  = 11*((tile_dim+1)*(tile_dim))*8
+
+   istat = cudaStreamSynchronize(NSstream)
+   t1 = MPI_Wtime()
+   do trial=1,ntrial
+		call tdma_pthomas_complexd_stageA <<<grid, block, smem, NSstream>>> &
+   							( tmpA(1:mat1), &
+   							  tmpB(1:mat1), &
+   							  tmpC(1:mat1), &
+   							  tmpD(1:mat1), &
+   							  tmpE(1:mat1), &
+								  n1m, batch, n2md)
+   enddo
+   istat = cudaStreamSynchronize(NSstream)
+   t2 = MPI_Wtime()
+   t_decoupled(1) = (t2-t1)/ntrial
+
+
+	istat = cudaStreamSynchronize(NSstream)
+	t1 = MPI_Wtime()
+	do trial=1,ntrial
+   	if (res /= 0) then
+			call tdma_pthomas_complexd_stageA <<<gridr, block, smem, NSstream>>> &
+									( tmpA(1:rmat1), &
+									  tmpB(1:rmat1), &
+									  tmpC(1:rmat1), &
+									  tmpD(1:rmat1), &
+									  tmpE(1:rmat1), &
+									  n1m, res, n2md)
+		endif
+	enddo
+	istat = cudaStreamSynchronize(NSstream)
+	t2 = MPI_Wtime()
+	t_decoupled(2) = (t2-t1)/ntrial
+	if (res == 0) t_decoupled(2) = t_decoupled(1)
+
+   deallocate( tmpA )
+   deallocate( tmpB )
+   deallocate( tmpC )
+   deallocate( tmpD )
+   deallocate( tmpE )
+
+	!>---------------------------------------------------------------
+   !>--TDMA for reduced matrix
+   allocate( tmpA(mat2) )
+   allocate( tmpB(mat2) )
+   allocate( tmpC(mat2) )
+   allocate( tmpD(mat2) )
+   allocate( tmpE(mat2) )
+
+	grid  = dim3( (n1m + tile_dim - 1)/tile_dim, &
+        			  (batch + tile_dim - 1)/tile_dim, 1 )
+	gridr = dim3( (n1m + tile_dim - 1)/tile_dim, &
+        			  (res + tile_dim - 1)/tile_dim, 1 )
+	block = dim3(tile_dim, tile_dim, 1)
+	smem  = 11*((tile_dim+1)*(tile_dim))*8
+
+   istat = cudaStreamSynchronize(NSstream)
+   t1 = MPI_Wtime()
+   do trial=1,ntrial
+		call tdma_pthomas_complexd_stageA <<<grid, block, smem, NSstream>>> &
+   							( tmpA(1:mat2), &
+   							  tmpB(1:mat2), &
+   							  tmpC(1:mat2), &
+   							  tmpD(1:mat2), &
+   							  tmpE(1:mat2), &
+								  batch, n1m/nprocs, 2*(nprocs-1))
+   enddo
+   istat = cudaStreamSynchronize(NSstream)
+   t2 = MPI_Wtime()
+   t_reduced(1) = (t2-t1)/ntrial*bat2
+
+   istat = cudaStreamSynchronize(NSstream)
+   t1 = MPI_Wtime()
+   do trial=1,ntrial
+      if (res /= 0) then
+			call tdma_pthomas_complexd_stageA <<<gridr, block, smem, NSstream>>> &
+									( tmpA(1:rmat2), &
+									  tmpB(1:rmat2), &
+									  tmpC(1:rmat2), &
+									  tmpD(1:rmat2), &
+									  tmpE(1:rmat2), &
+									  res, n1m/nprocs, 2*(nprocs-1))
+      endif
+   enddo
+   istat = cudaStreamSynchronize(NSstream)
+   t2 = MPI_Wtime()
+   t_reduced(2) = (t2-t1)/ntrial*bat2
+	if (res == 0) t_reduced(2) = t_reduced(1)
+
+   deallocate( tmpA )
+   deallocate( tmpB )
+   deallocate( tmpC )
+   deallocate( tmpD )
+   deallocate( tmpE )
+
+	!>---------------------------------------------------------------
+   !>--MPI_Alltoall_1
+   allocate( tmpA(8*batch*n1m) )
+   allocate( tmpB(8*batch*n1m/nprocs*nprocs) )
+
+	!>--k_batch
+	call MPI_Barrier( MPI_COMM_WORLD, ierr )
+   do trial=1,ntrial+1
+		if (trial == 2) t1 = MPI_Wtime()
+   	call MPI_Alltoall( tmpA, 8*batch*n1m/nprocs, MPI_DOUBLE_PRECISION, &
+   	               	 tmpB, 8*batch*n1m/nprocs, MPI_DOUBLE_PRECISION, &
+   	               	 MPI_COMM_WORLD, ierr)
+	enddo
+   t2 = MPI_Wtime()  
+   t_gather(1) = (t2 - t1)/ntrial  
+
+	!>--k_res
+	call MPI_Barrier( MPI_COMM_WORLD, ierr )
+   do trial=1,ntrial+1
+		if (trial == 2) t1 = MPI_Wtime()
+      if (res /= 0) then
+			call MPI_Alltoall( tmpA, 8*res*n1m/nprocs, MPI_DOUBLE_PRECISION, &
+									 tmpB, 8*res*n1m/nprocs, MPI_DOUBLE_PRECISION, &
+									 MPI_COMM_WORLD, ierr)
+		endif
+	enddo
+   t2 = MPI_Wtime()  
+   t_gather(2) = (t2 - t1)/ntrial  
+	if (res == 0) t_gather(2) = t_gather(1)
+
+   deallocate( tmpA )
+   deallocate( tmpB )
+
+	!>---------------------------------------------------------------
+   !>--MPI_Alltoall_2
+   allocate( tmpA(4*batch*n1m/nprocs*nprocs) )
+   allocate( tmpB(4*batch*n1m) )
+
+	!>--k_batch
+	call MPI_Barrier( MPI_COMM_WORLD, ierr )
+   do trial=1,ntrial+1
+		if (trial == 2) t1 = MPI_Wtime()
+		call MPI_Alltoall( tmpA, 4*batch*n1m/nprocs, MPI_DOUBLE_PRECISION, &
+									 tmpB, 4*batch*n1m/nprocs, MPI_DOUBLE_PRECISION, &
+									 MPI_COMM_WORLD, ierr)
+	enddo
+   t2 = MPI_Wtime()  
+   t_scatter(1) = (t2 - t1)/ntrial  
+
+	!>--k_res
+	call MPI_Barrier( MPI_COMM_WORLD, ierr )
+   do trial=1,ntrial+1
+		if (trial == 2) t1 = MPI_Wtime()
+      if (res /= 0) then
+			call MPI_Alltoall( tmpA, 4*res*n1m/nprocs, MPI_DOUBLE_PRECISION, &
+									 tmpB, 4*res*n1m/nprocs, MPI_DOUBLE_PRECISION, &
+									 MPI_COMM_WORLD, ierr)
+		endif
+	enddo
+   t2 = MPI_Wtime()  
+   t_scatter(2) = (t2 - t1)/ntrial  
+	if (res == 0) t_scatter(2) = t_scatter(1)
+
+   deallocate( tmpA )
+   deallocate( tmpB )
+
+	!>---------------------------------------------------------------
+   !>--update_ccap of tdma.cuf
+   allocate( tmpA(2*mat1) )
+   allocate( tmpcA(mat1) )
+
+	!>--k_batch
+   istat = cudaStreamSynchronize(NSstream)
+   t1 = MPI_Wtime()
+   do trial=1,ntrial
+  		call measure_update_ccap( tmpcA(1:mat1), tmpA(1:2*mat1), &
+	  									  n1m, n2md, batch, NSstream )
+   enddo
+   istat = cudaStreamSynchronize(NSstream)
+   t2 = MPI_Wtime()  
+   t_save(1) = (t2 - t1)/ntrial  
+
+   !>--k_res
+   istat = cudaStreamSynchronize(NSstream)
+   t1 = MPI_Wtime()
+   do trial=1,ntrial
+  		call measure_update_ccap( tmpcA(1:rmat1), tmpA(1:2*rmat1), &
+	  									  n1m, n2md, res, NSstream )
+   enddo
+   istat = cudaStreamSynchronize(NSstream)
+   t2 = MPI_Wtime()  
+   t_save(2) = (t2 - t1)/ntrial  
+	if (res == 0) t_save(2) = t_save(1)
+
+
+   deallocate( tmpA )
+   deallocate( tmpcA )
+
+	!>---------------------------------------------------------------
+   !>--step 8 of ppt.cuf
+   allocate( tmpA(2*mat1) )
+   allocate( tmpB(mat1) )
+   allocate( tmpC(mat1) )
+   allocate( tmpD(4*batch*n1m) )
+
+	!>--k_batch
+   istat = cudaStreamSynchronize(NSstream)
+   t1 = MPI_Wtime()
+   do trial=1,ntrial
+		!$cuf kernel do(3) <<<*,(*,*,1),stream=NSstream>>>
+		do j=1,n2md
+			do k=1,batch
+				do i=1,n1m
+					idx = i + n1m*(k-1) + batch*n1m*(j-1)
+					idx2 = 4*(k-1) + 4*batch*(i-1)
+					tmpA(idx) = tmpA(idx) &
+							 - tmpB(idx)*tmpD(1 + idx2) - tmpC(idx)*tmpD(3 + idx2)    !<--real
+					tmpA(idx + mat1) = tmpA(idx + mat1) &
+							 - tmpB(idx)*tmpD(2 + idx2) - tmpC(idx)*tmpD(4 + idx2)    !<--imag
+				enddo
+			enddo
+		enddo
+   enddo
+   istat = cudaStreamSynchronize(NSstream)
+   t2 = MPI_Wtime()  
+   t_correction(1) = (t2 - t1)/ntrial  
+
+   !>--k_res
+   istat = cudaStreamSynchronize(NSstream)
+   t1 = MPI_Wtime()
+   do trial=1,ntrial
+		!$cuf kernel do(3) <<<*,(*,*,1),stream=NSstream>>>
+		do j=1,n2md
+			do k=1,res
+				do i=1,n1m
+					idx = i + n1m*(k-1) + batch*n1m*(j-1)
+					idx2 = 4*(k-1) + 4*res*(i-1)
+					tmpA(idx) = tmpA(idx) &
+							 - tmpB(idx)*tmpD(1 + idx2) - tmpC(idx)*tmpD(3 + idx2)    !<--real
+					tmpA(idx + rmat1) = tmpA(idx + rmat1) &
+							 - tmpB(idx)*tmpD(2 + idx2) - tmpC(idx)*tmpD(4 + idx2)    !<--imag
+				enddo
+			enddo
+		enddo
+   enddo
+   istat = cudaStreamSynchronize(NSstream)
+   t2 = MPI_Wtime()  
+   t_correction(2) = (t2 - t1)/ntrial  
+	if (res == 0) t_correction(2) = t_correction(1)
+
+
+   deallocate( tmpA )
+   deallocate( tmpB )
+   deallocate( tmpC )
+   deallocate( tmpD )
+
+	!>---------------------------------------------------------------
+   !>--Subroutine configure_tdmdiag in tdma_main.cuf
+   allocate( tmpA(mat1) )
+   allocate( tmpB(mat1) )
+   allocate( tmpC(mat1) )
+   allocate( tmpD(mat1) )
+   allocate( tmpE(mat1) )
+   allocate( tmpcA(mat1) )
+   allocate( tmp3(n2) ) !<--d_hhdy
+   allocate( tmp4(n2) ) !<--d_vvdy
+   allocate( tmp5(n2md) ) !<--d_fixjl
+   allocate( tmp6(n2md) ) !<--d_fixju
+
+	!>--k_batch
+   istat = cudaStreamSynchronize(NSstream)
+   t1 = MPI_Wtime()
+   do trial=1,ntrial
+      call measure_configure_tdmdiag( &
+								tmpA(1: mat1), &
+								tmpB(1: mat1), &
+                        tmpC(1: mat1), &
+								tmpD(1: mat1), &
+                        tmpE(1: mat1), &
+                        tmpcA(1: mat1), batch, n1m, n2md, n3m, &
+							  	tmp3, tmp4, tmp5, tmp6, NSstream)
+   enddo
+   istat = cudaStreamSynchronize(NSstream)
+   t2 = MPI_Wtime()  
+   t_configure(1) = (t2 - t1)/ntrial  
+
+
+   !>--k_res
+   istat = cudaStreamSynchronize(NSstream)
+   t1 = MPI_Wtime()
+   do trial=1,ntrial
+      call measure_configure_tdmdiag( &
+								tmpA(1: rmat1), &
+								tmpB(1: rmat1), &
+                        tmpC(1: rmat1), &
+								tmpD(1: rmat1), &
+                        tmpE(1: rmat1), &
+                        tmpcA(1: rmat1), res, n1m, n2md, n3m, &
+							  	tmp3, tmp4, tmp5, tmp6, NSstream)
+   enddo
+   istat = cudaStreamSynchronize(NSstream)
+   t2 = MPI_Wtime()  
+   t_configure(2) = (t2 - t1)/ntrial  
+	if (res == 0) t_configure(2) = t_configure(1)
+
+
+   deallocate( tmpA )
+   deallocate( tmpB )
+   deallocate( tmpC )
+   deallocate( tmpD )
+   deallocate( tmpE )
+   deallocate( tmpcA )
+   deallocate( tmp3, tmp4, tmp5, tmp6 )
+
+	!>------------------------------------------------------------
+	!!  Calculate total calculation time
+	!!------------------------------------------------------------
+	ta = t_decoupled + t_configure
+	tb = t_reduced
+	tc = t_correction + t_save
+	ta2b = t_gather
+	tb2c = t_gather
+	
+	if (res == 0) padding = 0
+	if (res /= 0) padding = 1
+	
+	t_com = 0d0 ! <-- The communication time overflowed during the last step
+
+	if (fin+padding >= 4) then
+		!>-- A_1	+ A_2
+		t_loc = ta(1) + max( ta(1), ta2b(1) )
+		!>-- B_1 + empty + A_3		
+		if ( ta2b(1) + tb2c(1) + t_com > tb(1) + ta(1) + tb(1) ) then
+			t_loc = t_loc + ta2b(1) + tb2c(1) + t_com - tb(1)
+			t_com = tb(1)
+		elseif ( ta2b(1) + tb2c(1) + t_com < tb(1) + ta(1) ) then
+			t_loc = t_loc + tb(1) + ta(1)
+			t_com = 0d0
+		else
+			t_loc = t_loc + tb(1) + ta(1)
+			t_com = ta2b(1) + tb2c(1) + t_com - tb(1) - ta(1)
+		endif
+		!>-- B_(i-1) + C_(i-2) + A_i		
+		do i = 4,fin-1+padding 
+			if ( ta2b(1) + tb2c(1) + t_com > tb(1) + tc(1) + ta(1) + tb(1) ) then
+				t_loc = t_loc + ta2b(1) + tb2c(1) + t_com - tb(1)
+				t_com = tb(1)
+			elseif ( ta2b(1) + tb2c(1) + t_com < tb(1) + tc(1) + ta(1) ) then
+				t_loc = t_loc + tb(1) + tc(1) + ta(1)
+				t_com = 0d0
+			else
+				t_loc = t_loc + tb(1) + tc(1) + ta(1)
+				t_com = ta2b(1) + tb2c(1) + t_com - tb(1) - tc(1) - ta(1)
+			endif
+		enddo
+		!>-- B_(N-2) + C_(N-3) + A_(N-1)		
+		if ( ta2b(1) + tb2c(1) + t_com > tb(1) + tc(1) + ta(2) + tb(1) ) then
+			t_loc = t_loc + ta2b(1) + tb2c(1) + t_com - tb(1)
+			t_com = tb(1)
+		elseif ( ta2b(1) + tb2c(1) + t_com < tb(1) + tc(1) + ta(2) ) then
+			t_loc = t_loc + tb(1) + ta(2) + tc(1)
+			t_com = 0d0
+		else
+			t_loc = t_loc + tb(1) + ta(2) + tc(1)
+			t_com = ta2b(1) + tb2c(1) + t_com - tb(1) - tc(1) - ta(2)
+		endif
+		!>-- B_(N-1) + C_(N-2) + empty		
+		if ( ta2b(2) + t_com < tb(1) ) then
+			t_loc = t_loc + tb(1) + max( tc(1) + tb(2), tb2c(1) )
+		else
+			t_loc = t_loc + max( ta2b(2) + tb2c(1) + t_com, tb(1) + tc(1) + tb(2) )
+		endif
+		!>-- remaining process
+		t_loc = t_loc + max( tc(1), tb2c(2) ) + tc(2)
+
+	elseif (fin+padding == 3) then
+		!>-- A_1	+ A_2
+		t_loc = ta(1) + max( ta(1), ta2b(1) )
+		!>-- B_1 + empty + A_3		
+		if ( ta2b(1) + tb2c(1) + t_com > tb(1) + ta(2) + tb(1) ) then
+			t_loc = t_loc + ta2b(1) + tb2c(1) + t_com - tb(1)
+			t_com = tb(1)
+		elseif ( ta2b(1) + tb2c(1) + t_com < tb(1) + ta(2) ) then
+			t_loc = t_loc + tb(1) + ta(2)
+			t_com = 0d0
+		else
+			t_loc = t_loc + tb(1) + ta(2)
+			t_com = ta2b(1) + tb2c(1) + t_com - tb(1) - ta(2)
+		endif
+		!>-- B_2 + C_1 + empty		
+		if ( ta2b(2) + t_com < tb(1) ) then
+			t_loc = t_loc + tb(1) + max( tc(1) + tb(2), tb2c(1) )
+		else
+			t_loc = t_loc + max( ta2b(2) + tb2c(1) + t_com, tb(1) + tc(1) + tb(2) )
+		endif
+		!>-- remaining process
+		t_loc = t_loc + max( tc(1), tb2c(2) ) + tc(2)
+
+	elseif (fin+padding == 2) then
+		!>-- A_1	+ A_2
+		t_loc = ta(1) + max( ta(2), ta2b(1) )
+		!>-- B_1 + empty + empty		
+		if ( ta2b(2) < tb(1) ) then
+			t_loc = t_loc + tb(1) + max( tb(2), tb2c(1) )
+		else
+			t_loc = t_loc + max( ta2b(2) + tb2c(1), tb(1) + tb(2) )
+		endif
+		!>-- remaining process
+		t_loc = t_loc + max( tc(1), tb2c(2) ) + tc(2)
+
+	elseif (fin+padding == 1) then
+		t_loc = ta(1) + tb(1) + tc(1) + ta2b(1) + tb2c(1)
+	endif
+
+	if(rank==0) print*,'time decoupled', t_decoupled
+	if(rank==0) print*,'time reduced', t_reduced
+	if(rank==0) print*,'time gather', t_gather
+	if(rank==0) print*,'time scatter', t_scatter
+	if(rank==0) print*,'time configure', t_configure
+	if(rank==0) print*,'time save', t_save
+	if(rank==0) print*,'time correction', t_correction
+
+end subroutine
+
+!>======================================================================
+subroutine measure_configure_tdmdiag &
+( a, b, c, d_real, d_imag, ccap_t, nz, n1m, n2md, n3m, &
+hhdy, vvdy, fixjl, fixju, NSstream )
+
+	use global_host, only: rank, nprocs, tile_dim, block_rows
+   use cudafor
+	use mpi
+   implicit none
+   real(r8), device, intent(inout) :: a(*)				!<--(4or2)*nz*n1m*n2md
+   real(r8), device, intent(inout) :: c(*)				!<--(4or2)*nz*n1m*n2md
+   real(r8), device, intent(out)   :: b(*)				!<--(4or2)*nz*n1m*n2md
+   real(r8), device, intent(out)   :: d_real(*)			!<--nz*n1m*n2md
+   real(r8), device, intent(out)   :: d_imag(*)			!<--nz*n1m*n2md
+   complex(r8), device, intent(inout) :: ccap_t(*)		!<--n2md*n1m*n3m
+   integer(i4), intent(in) :: nz, n1m, n2md, n3m
+   !--------------------------------------------------
+   real(r8), device, intent(in) :: hhdy(*)
+   real(r8), device, intent(in) :: vvdy(*)
+   real(r8), device, intent(in) :: fixjl(*)
+   real(r8), device, intent(in) :: fixju(*)
+   integer(cuda_stream_kind), intent(in) :: NSstream
+   !--------------------------------------------------
+   integer(i4) :: smem
+   type(dim3)  :: grid, block
+   !--------------------------------------------------
+   integer(i4) :: i, j, jg, k, kg, idx, idx1, idx2, matsize
+   real(r8) :: fixl, fixu
+   !--------------------------------------------------
+   real(r8) :: t1, t2
+
+	matsize = n1m*n2md*nz
+
+   !>--------------------------
+   !! Left-hand side diagonals
+   !!--------------------------
+   !$cuf kernel do(3) <<<*,*,stream=NSstream>>>
+   do j=1,n2md
+   	do k=1,nz
+      	do i=1,n1m
+            fixl = fixjl(j)
+            fixu = fixju(j)
+            jg = j + n2md*rank
+            idx = i + n1m*(k-1) + n1m*nz*(j-1)
+            a(idx) = hhdy(jg)*vvdy(jg)  *(1.0_r8-fixl)*(1.0_r8-fixu)
+            c(idx) = hhdy(jg)*vvdy(jg+1)*(1.0_r8-fixl)*(1.0_r8-fixu)
+            b(idx) = - ( a(idx) + c(idx) ) & !<-- For non-boundary cells
+							+ fixl+fixu !<-- For Dirichlet B.C.
+         enddo
+      enddo
+   enddo
+
+   !>-------------------------------------
+   !! Right-hand side diagonals (complex)
+   !!-------------------------------------
+   grid  = dim3(n2md/tile_dim, n1m/tile_dim, nz)
+	block = dim3(tile_dim, block_rows, 1)
+	smem  = 2*((tile_dim+1)*(tile_dim))*8
+
+   call configure_tdmdiag_rhs<<<grid, block, smem, NSstream>>> &
+        ( d_real, d_imag, ccap_t, n1m, n2md, nz, tile_dim)
+
+end subroutine
+
+!>======================================================================
+attributes(global) subroutine configure_tdmdiag_rhs &
+( d_real, d_imag, ccap_t, n1m, n2md, nz, tile_dim)
+
+   use global_host, only: block_rows
+   implicit none
+   real(r8),    device, intent(out) :: d_real(*) !<--ikj
+   real(r8),    device, intent(out) :: d_imag(*) !<--ikj
+   complex(r8), device, intent(in)  :: ccap_t(*) !<--jik
+   integer(i4), value, intent(in) :: n1m, n2md, nz
+   integer(i4), value, intent(in) :: tile_dim
+   !-------------------------------------------------------
+   real(r8), shared :: tile_r(tile_dim+1,tile_dim)
+   real(r8), shared :: tile_i(tile_dim+1,tile_dim)
+   integer(i4) :: x, y, zloc, zglb, j, tid
+   complex(r8) :: val
+   !-------------------------------------------------------
+
+   y = (blockIdx%x-1)*tile_dim + threadIdx%x
+   x = (blockIdx%y-1)*tile_dim + threadIdx%y
+	zloc = blockIdx%z
+	zglb = zloc
+
+   do j = 0, tile_dim-1, block_rows
+		tid = y + n2md*(x+j-1) + n2md*n1m*(zglb-1)
+		val = ccap_t(tid)
+		tile_r(threadIdx%x, threadIdx%y+j) = real(val)
+		tile_i(threadIdx%x, threadIdx%y+j) = aimag(val)
+   enddo
+
+   call syncthreads()
+
+   y = (blockIdx%x-1)*tile_dim + threadIdx%y
+   x = (blockIdx%y-1)*tile_dim + threadIdx%x
+
+   do j = 0, tile_dim-1, block_rows
+		tid = x + n1m*(zloc-1) + nz*n1m*(y+j-1)
+	   d_real(tid) = tile_r(threadIdx%y+j, threadIdx%x)
+      d_imag(tid) = tile_i(threadIdx%y+j, threadIdx%x)
+   enddo
+
+end subroutine
+
+!>======================================================================
+subroutine measure_update_ccap( ccap_t, rhs, n1m, n2md, nz, NSstream)
+
+	use global_host, only: tile_dim, block_rows
+   use cudafor
+   implicit none
+
+   complex(r8), device, intent(inout) :: ccap_t(*)
+   real(r8),    device, intent(in)    :: rhs(*)
+   integer(i4), intent(in) :: n1m, n2md, nz
+   !--------------------------------------------------
+   integer(cuda_stream_kind), intent(in) :: NSstream
+   !--------------------------------------------------
+   integer(i4) :: smem
+   type(dim3)  :: grid, block
+   !--------------------------------------------------
+
+   grid  = dim3(n1m/tile_dim, n2md/tile_dim, nz)
+	block = dim3(tile_dim, block_rows, 1)
+	smem  = 2*((tile_dim+1)*(tile_dim))*8
+
+   call update_ccap_kernel<<<grid, block, smem, NSstream>>> &
+        ( ccap_t, rhs, n1m, n2md, nz, tile_dim )
+
+end subroutine 
+
+!>======================================================================
+attributes(global) subroutine update_ccap_kernel &
+( ccap_t, rhs, n1m, n2md, nz, tile_dim )
+
+   use global_host, only: block_rows
+   implicit none
+   complex(r8), device, intent(inout) :: ccap_t(*)
+   real(r8),    device, intent(in)    :: rhs(*)
+   integer(i4), value, intent(in) :: n1m, n2md, nz
+   integer(i4), value, intent(in) :: tile_dim
+   !-------------------------------------------------------
+   real(r8), shared :: tile_r(tile_dim+1, tile_dim)
+   real(r8), shared :: tile_i(tile_dim+1, tile_dim)
+   integer(i4) :: x, y, zloc, zglb, j, tid, matsize
+   !-------------------------------------------------------
+
+   matsize = n2md*n1m*nz
+
+   x = (blockIdx%x-1)*tile_dim + threadIdx%x
+   y = (blockIdx%y-1)*tile_dim + threadIdx%y
+	zloc = blockIdx%z
+
+   do j = 0, tile_dim-1, block_rows
+		tid = x + n1m*(zloc-1) + nz*n1m*(y+j-1)
+		tile_r(threadIdx%x, threadIdx%y+j) = rhs(tid)
+		tile_i(threadIdx%x, threadIdx%y+j) = rhs(tid+matsize)
+   enddo
+
+   call syncthreads()
+
+   x = (blockIdx%x-1)*tile_dim + threadIdx%y
+   y = (blockIdx%y-1)*tile_dim + threadIdx%x
+	zglb = zloc
+
+   do j = 0, tile_dim-1, block_rows
+		tid = y + n2md*(x+j-1) + n2md*n1m*(zglb-1)
+      ccap_t(tid) = dcmplx( tile_r(threadIdx%y+j, threadIdx%x), &
+									 tile_i(threadIdx%y+j, threadIdx%x) )
+   enddo
+
+end subroutine 
+!>======================================================================
+end module
