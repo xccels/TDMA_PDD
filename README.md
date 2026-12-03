@@ -6,7 +6,8 @@
 This repository collects three parallel tridiagonal matrix algorithm (TDMA)
 libraries for large-scale simulations on distributed-memory systems. The PDD-based libraries target
 diagonally dominant tridiagonal systems, and the PPT-based Pipelined_TDMA targets general
-tridiagonal systems. Each library is self-contained in its
+tridiagonal systems. PDD (parallel diagonal dominant) and PPT (parallel partition LU) are the
+divide-and-conquer tridiagonal algorithms of Sun et al. (1989)\*. Each library is self-contained in its
 own folder with its own build files, example problem, README and LICENSE.
 
 | Folder | Library | Description | Hardware | Language | Compiler / MPI |
@@ -14,28 +15,6 @@ own folder with its own build files, example problem, README and LICENSE.
 | [`PDD_TDMA_CPU`](./PDD_TDMA_CPU) | PDD_TDMA (CPU) | For **diagonally dominant tridiagonal systems**, using the PDD algorithm | Multi-core CPUs | Fortran 90 + MPI | MVAPICH2 2.3.6, Intel Fortran Compiler 18.0.3 |
 | [`PDD_TDMA_GPU`](./PDD_TDMA_GPU) | PDD_TDMA (GPU) | For **diagonally dominant tridiagonal systems**, using the PDD algorithm with a batched Thomas kernel for the local systems | Multi-GPU | CUDA Fortran + MPI | NVIDIA HPC SDK 24.1 |
 | [`Pipelined_TDMA`](./Pipelined_TDMA) | Pipelined_TDMA | For **general tridiagonal systems**, using the pipelined PPT method, which overlaps communication with computation | Multi-GPU | CUDA Fortran + MPI | NVIDIA HPC SDK 24.1 |
-
-## Algorithms: PDD and PPT
-
-Both algorithms were proposed by Sun et al. [1] as divide-and-conquer methods for solving tridiagonal
-systems on distributed-memory machines. An n×n tridiagonal matrix is partitioned into p
-tridiagonal submatrices, one per processor. Each processor solves its own submatrix system
-independently (divide), and the coupling between neighboring partitions is then resolved through a
-small reduced tridiagonal system of size 2(p−1)×2(p−1) built from the interface values (conquer).
-
-- **PPT — Parallel Partition LU algorithm** [1]: the reduced 2(p−1)×2(p−1) system is solved
-  exactly, so the method applies to **general tridiagonal systems** and supports both pivoting and
-  non-pivoting solves. Its cost and communication grow with the number of processors because the
-  reduced system grows with p. Pipelined_TDMA builds on PPT: it distributes the reduced systems
-  evenly over all GPUs and pipelines batches of tridiagonal systems so that communication and the
-  small reduced-system solves are hidden behind the scalable computation stages [4].
-- **PDD — Parallel Diagonal Dominant algorithm** [1]: for **diagonally dominant tridiagonal
-  systems**, the off-diagonal entries of the reduced system decay exponentially as the number of
-  rows per processor (n/p) increases. The reduced system therefore becomes block-diagonal with
-  independent 2×2 blocks within machine accuracy, so each processor only exchanges data with its
-  neighbor and no global gather is required. This gives a highly parallel solver whose approximate
-  solution equals the exact solution within machine accuracy when n/p is sufficiently large
-  [1, 2, 3].
 
 ## Quick start
 
@@ -96,10 +75,11 @@ folder for build options and run instructions.
 
 If you use these libraries, please cite the corresponding papers.
 
-1. X.-H. Sun, H. Z. Sun, L. M. Ni, "Parallel algorithms for solution of tridiagonal systems on multicomputers," *Proceedings of the 3rd International Conference on Supercomputing (ICS '89)*, pp. 303–312, ACM, 1989. (PDD and PPT algorithms)
-2. PDD_TDMA (CPU): H. Moon, S. Hong, D. You, "Application of the parallel diagonal dominant algorithm for the incompressible Navier-Stokes equations," *J. Comput. Phys.* 423 (2020) 109795.
-3. PDD_TDMA (GPU): S. Ha, J. Park, D. You, "A multi-GPU method for ADI-based fractional-step integration of incompressible Navier-Stokes equations," *Comput. Phys. Commun.* 265 (2021) 107999.
-4. Pipelined_TDMA: S. Kim, J. Kim, S. Ha, D. You, "A Highly Scalable Pipelined Tridiagonal Matrix Algorithm for GPUs and Its Application to Incompressible Navier-Stokes Solver," arXiv:2509.03933.
+- PDD_TDMA (CPU): H. Moon, S. Hong, D. You, "Application of the parallel diagonal dominant algorithm for the incompressible Navier-Stokes equations," *J. Comput. Phys.* 423 (2020) 109795.
+- PDD_TDMA (GPU): S. Ha, J. Park, D. You, "A multi-GPU method for ADI-based fractional-step integration of incompressible Navier-Stokes equations," *Comput. Phys. Commun.* 265 (2021) 107999.
+- Pipelined_TDMA: S. Kim, J. Kim, S. Ha, D. You, "A Highly Scalable Pipelined Tridiagonal Matrix Algorithm for GPUs and Its Application to Incompressible Navier-Stokes Solver," arXiv:2509.03933.
+
+\* Reference: X.-H. Sun, H. Z. Sun, L. M. Ni, "Parallel algorithms for solution of tridiagonal systems on multicomputers," *Proceedings of the 3rd International Conference on Supercomputing (ICS '89)*, pp. 303–312, 1989.
 
 ## License
 
