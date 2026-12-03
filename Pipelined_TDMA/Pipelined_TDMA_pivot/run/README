@@ -1,0 +1,24 @@
+Execution command: mpirun -np 4(number of processor) ./tdma_v0201_pLU
+
+dump        
+	 0: Standard case
+	-1: Validation mode (display some point data in 3D domain for debuging)
+	 1: Display computation time
+	 2: Display only the computation time of each stage (results will be incorrect)
+
+batch_size
+	0: Use batch size optimization method via pre-computation
+	non-zero: Fix batch size for TDMA at that non-zero value
+	*Some of time estimation will be shown as "NAN" when (Ny/batch_siz) .ge. 4
+
+xl, yl, zl
+	domain length in each direction
+
+grid_alpha
+	parameter that determining grid spacing expansion ratio along y-direction
+
+tile_dim
+	'tile_dim' is used to determine the CUDA grid dimension (not to be confused with the computational grid of the 3D domain).
+	The number of grid cells in the x-direction must be a multiple of tile_dim.
+	The number of grid cells in the y-direction must be a multiple of tile_dim × (number of GPUs).
+
