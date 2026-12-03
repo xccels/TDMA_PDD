@@ -27,10 +27,37 @@ cd run
 mpirun -np <number_of_gpus> ./tdma_v2026_PDD
 ```
 
+## Examples
+
+Each library includes an example driver in `examples/`, a runtime input file in `run/`, and a
+README in `run/` describing the input parameters. After `make`, the executable is placed in `run/`.
+
+| Library | Example problem | Input file | Output |
+|---|---|---|---|
+| PDD_TDMA_CPU | Diagonally dominant tridiagonal systems with random coefficients (a = 0.1·rand, b = 1, c = 0.1·rand) solved in a 3D domain decomposed over npx×npy×npz processes | `run/input.dat` | Error of the PDD solution (machine precision for an appropriate grid and process count) |
+| PDD_TDMA_GPU | y-direction systems from I − coef·d²/dy² on a nonuniform y grid, with exact solution f(x,y,z) = x + 2y + 3z | `run/tdma.in` | Maximum relative error and mean absolute error; optional timing and PDD error-bound diagnostics (`dump`) |
+| Pipelined_TDMA | Af = f'' in the y-direction on a nonuniform (hyperbolic-tangent) y grid, with exact solution f = x·(a·y² + b·y + c)·z, where a, b, c are random in [1, 2] | `run/tdma.in` | Solution error; optional timing per pipeline stage (`dump`) and automatic batch-size selection (`batch_size = 0`) |
+
+Run commands:
+
+```
+# PDD_TDMA_CPU
+cd PDD_TDMA_CPU/run && mpirun -np 8 ./tdma_pdd_cpu
+
+# PDD_TDMA_GPU  (GPU count in tdma.in must match the MPI process count)
+cd PDD_TDMA_GPU/run && mpirun -np <number_of_gpus> ./tdma_v2026_PDD
+
+# Pipelined_TDMA  (pivot: p-LU, nopivot: p-Thomas-manual)
+cd Pipelined_TDMA/Pipelined_TDMA_pivot/run   && mpirun -np <number_of_gpus> ./tdma_v0201_pLU
+cd Pipelined_TDMA/Pipelined_TDMA_nopivot/run && mpirun -np <number_of_gpus> ./tdma_v0201_pThomasManual
+```
+
+See the README in each folder for details.
+
 ## Requirements
 
 - **CPU library (PDD_TDMA_CPU)** can be compiled with MVAPICH2 2.3.6 and the Intel Fortran Compiler 18.0.3.
-- **GPU libraries (PDD_TDMA_GPU, Pipelined_TDMA)** can be compiled with NVIDIA HPC SDK 24.1 (nvfortran, CUDA 12.3, cuSPARSE) and its bundled MPI.
+- **GPU libraries (PDD_TDMA_GPU, Pipelined_TDMA)** can be compiled with NVIDIA HPC SDK 24.1 (nvfortran, CUDA 12.3) and its bundled MPI.
 
 Set the compiler and library paths in each `Makefile.inc` for your system. See the README in each
 folder for build options and run instructions.
