@@ -3,15 +3,17 @@
 ![](https://img.shields.io/badge/Fortran-Fortran_90%20%7C%20CUDA_Fortran-blue.svg)
 ![](https://img.shields.io/badge/license-BSD_3--Clause-blue.svg)
 
-This repository collects three parallel tridiagonal matrix algorithm (TDMA) libraries for
-large-scale simulations on distributed-memory systems. Each library is self-contained in its
+This repository collects three multi-dimensional parallel tridiagonal matrix algorithm (TDMA)
+libraries for large-scale simulations on distributed-memory systems. The PDD-based libraries target
+diagonally dominant tridiagonal systems, and the PPT-based Pipelined_TDMA targets general
+tridiagonal systems. Each library is self-contained in its
 own folder with its own build files, example problem, README and LICENSE.
 
-| Folder | Library | Target | Language | Method |
-|---|---|---|---|---|
-| [`PDD_TDMA_CPU`](./PDD_TDMA_CPU) | PDD_TDMA (CPU) | Multi-core CPUs (MPI) | Fortran 90 + MPI | Parallel diagonal dominant (PDD) algorithm for multi-dimensional, diagonally dominant tridiagonal systems |
-| [`PDD_TDMA_GPU`](./PDD_TDMA_GPU) | PDD_TDMA (GPU) | Multi-GPU (MPI) | CUDA Fortran + MPI | PDD algorithm for diagonally dominant tridiagonal systems on multiple GPUs, with a batched Thomas kernel for local systems |
-| [`Pipelined_TDMA`](./Pipelined_TDMA) | Pipelined_TDMA | Multi-GPU (CUDA-aware MPI) | CUDA Fortran + MPI | Pipelined divide-and-conquer (PPT-based) TDMA for general tridiagonal systems, overlapping communication with computation |
+| Folder | Library | Description | Hardware | Language | Compiler / MPI |
+|---|---|---|---|---|---|
+| [`PDD_TDMA_CPU`](./PDD_TDMA_CPU) | PDD_TDMA (CPU) | Multi-dimensional TDMA for **diagonally dominant tridiagonal systems** using the parallel diagonal dominant (PDD) algorithm | Multi-core CPUs | Fortran 90 + MPI | MVAPICH2 2.3.6, Intel Fortran Compiler 18.0.3 |
+| [`PDD_TDMA_GPU`](./PDD_TDMA_GPU) | PDD_TDMA (GPU) | Multi-dimensional TDMA for **diagonally dominant tridiagonal systems** using the PDD algorithm, with a batched Thomas kernel for the local systems | Multi-GPU | CUDA Fortran + MPI | NVIDIA HPC SDK 24.1 |
+| [`Pipelined_TDMA`](./Pipelined_TDMA) | Pipelined_TDMA | Multi-dimensional TDMA for **general tridiagonal systems** using a pipelined parallel partition (PPT) divide-and-conquer method that overlaps communication with computation | Multi-GPU | CUDA Fortran + CUDA-aware MPI | NVIDIA HPC SDK 24.1 |
 
 ## Quick start
 
@@ -25,7 +27,13 @@ cd run
 mpirun -np <number_of_gpus> ./tdma_v2026_PDD
 ```
 
-See the README in each folder for prerequisites, build options and run instructions.
+## Requirements
+
+- **CPU library (PDD_TDMA_CPU)** must be compiled with MVAPICH2 2.3.6 and the Intel Fortran Compiler 18.0.3.
+- **GPU libraries (PDD_TDMA_GPU, Pipelined_TDMA)** must be compiled with NVIDIA HPC SDK 24.1 (nvfortran, CUDA 12.3, cuSPARSE) and its bundled MPI.
+
+Set the compiler and library paths in each `Makefile.inc` for your system. See the README in each
+folder for build options and run instructions.
 
 ## Authors
 
