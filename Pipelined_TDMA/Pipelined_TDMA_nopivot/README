@@ -1,0 +1,35 @@
+!>======================================================================
+!!
+!!    Last Update: Jun. 14, 2026
+!!    Seung-chan Kim
+!!    FPE POSTECH
+!!
+!!    DESCRIPTION
+!!    @brief
+!!		A Highly Scalable TDMA for GPUs and Its Application
+!!		to Flow Solver Optimization
+!!
+!!======================================================================
+!!
+!!    X1 (OR X): UNIFORM GRIDS
+!!    X2 (OR Y): NON-UNIFORM GRIDS, HYPERBOLIC TANGENT FUNCTION IS EMPLOYED. (Abe et al., 2001)
+!!    X3 (OR Z): UNIFORM GRIDS
+!!
+!!    TDMA example:
+!!			> Problem: solving tridiagonal system Af = f'' (TDMA IN THE X2-DIRECTION)
+!!			> Get f(x2) from f''(x2) with boundary condition ( f(x2(1)) and f(x2(end)) )
+!!			> The entries of matrix A are calculated using a first-order accurate FDM for the second derivative.
+!!			> f'' = x1 *2a *x3
+!!			> f_exact = x1 *(a*x2^2 + b*x2 + c) *x3, where a,b,c is random variable within the range [1,2]
+!!
+!!    Used TDMA routine for solving tridiagonal system with a GPU:
+!!			> manual code based on parallel Thomas algorithm
+!!
+!!======================================================================
+!!
+!!		Compile and Execution Instructions
+!!
+!!		This code is compiled and executed using NVIDIA HPC SDK v20.11.
+!!		The CUDA library path (specified in Makefile.inc) must be explicitly set according to your system environment.
+!!
+!!======================================================================
