@@ -14,7 +14,7 @@ own folder with its own build files, example problem, README and LICENSE.
 |---|---|---|---|---|---|
 | [`PDD_TDMA_CPU`](./PDD_TDMA_CPU) | PDD_TDMA (CPU) | For **diagonally dominant tridiagonal systems**, using the PDD algorithm | Multi-core CPUs | Fortran 90 + MPI | MVAPICH2 2.3.6, Intel Fortran Compiler 18.0.3 |
 | [`PDD_TDMA_GPU`](./PDD_TDMA_GPU) | PDD_TDMA (GPU) | For **diagonally dominant tridiagonal systems**, using the PDD algorithm with a batched Thomas kernel for the local systems | Multi-GPU | CUDA Fortran + MPI | NVIDIA HPC SDK 24.1 |
-| [`Pipelined_TDMA`](./Pipelined_TDMA) | Pipelined_TDMA | For **general tridiagonal systems**, using the pipelined PPT method, which overlaps communication with computation | Multi-GPU | CUDA Fortran + MPI | NVIDIA HPC SDK 24.1 |
+| [`Pipelined_TDMA`](./Pipelined_TDMA) | Pipelined_TDMA (GPU) | For **general tridiagonal systems**, using the pipelined PPT method, which overlaps communication with computation | Multi-GPU | CUDA Fortran + MPI | NVIDIA HPC SDK 24.1 |
 
 ## Quick start
 
