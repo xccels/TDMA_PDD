@@ -29,7 +29,7 @@
 !!
 !!		Compile and Execution Instructions
 !!
-!!		This code is compiled and executed using NVIDIA HPC SDK v20.11.
+!!		This code can be compiled and executed using NVIDIA HPC SDK 24.1.
 !!		The CUDA library path (specified in Makefile.inc) must be explicitly set according to your system environment.
 !!
 !!======================================================================
