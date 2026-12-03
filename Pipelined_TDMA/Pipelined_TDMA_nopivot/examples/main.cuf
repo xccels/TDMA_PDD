@@ -1,0 +1,103 @@
+!>%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+!!
+!!    THE MAIN PROGRAM
+!!
+!!%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+program main
+
+   use global_host
+   use global_dev
+   use cudafor
+   use nvtx
+   use mpi
+   use m_geometry
+   use m_initialize
+   use m_solver_main
+
+   implicit none
+   include 'omp_lib.h'
+   character(len=15) :: infile
+   integer(i4) :: ngpu
+   logical :: done
+
+   !>--Miscellaneous
+   integer(i4) :: ierr
+   integer(i4) :: ompid
+   real(r8) :: t1,t2
+   character(len=7) :: timestep
+
+   !>===============================================================
+   !!                        Initialization
+   !!===============================================================
+	infile = 'tdma.in'
+	call read_infile(infile,ngpu)
+   call init_device(ngpu)         !<--Initialize MPI and set target GPUs
+   call check_infile(infile)      !<--Dump & check infile information
+	call malloc_host(n1m,n2m,n3m)
+	call malloc_device
+
+	call geometry_config
+
+	call copy_host2dev
+	call set_smem
+
+	call MPI_Barrier(MPI_COMM_WORLD,ierr)
+	!>------------------------------------------
+
+
+	call checkstat( cudaSetDevice(igpu(rank)) )
+	if (rank == 0) print *,&
+	'************************'//&
+	 ' Time Advancement '//&
+	'************************'
+	call cudaProfilerStart
+	if (rank == 0) print *
+	ntii = ntii + 1
+	!>--------------
+	!>===============================================================
+	!!                       		Iteration
+	!!===============================================================
+	iteration: do ntime = ntii, ntif
+
+		t1 = MPI_Wtime()
+		if (rank == 0) write(timestep,'(i7)') ntime
+		if (rank == 0) print *,&
+		'---------------------------------'//&
+		'---------------------------------'
+
+		!>--Main TDMA solver
+		call solver_main
+
+		!>--Check computation time per timestep
+		call MPI_Barrier(MPI_COMM_WORLD,ierr)
+		t2 = MPI_Wtime() - t1
+		if (rank == 0) then
+			call dump_solvetime(ntime,t2)
+			print *
+		endif
+		call nvtxEndRange !Timestep
+
+		!>--Check if the simulation should shut down
+		done = check_shutdown()
+
+		if (done) exit 
+
+	enddo iteration
+
+	!>===============================================================
+	call cudaProfilerStop
+
+	!>--Free memory and finalize
+	call free_device
+	call MPI_Barrier(MPI_COMM_WORLD,ierr)
+
+   call free_host
+   call MPI_Finalize( ierr )
+   call checkstat( cudaDeviceReset() )    !<--for profiling
+   if (rank == 0) stop 'DONE.'
+
+  320 format(' NTIME=',i7,', CFL=',f10.6,', DT=',f15.11,', T=',f13.6)
+
+end program
+
