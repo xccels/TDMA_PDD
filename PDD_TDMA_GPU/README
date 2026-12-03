@@ -3,8 +3,8 @@
 !!    NVIDIA HPC SDK / NVFORTRAN
 !!
 !!    DESCRIPTION
-!!       Multi-dimensional parallel TDMA for diagonally dominant
-!!       tridiagonal systems on multiple GPUs (PDD_TDMA GPU).
+!!       Parallel TDMA for diagonally dominant tridiagonal systems
+!!       on multiple GPUs (PDD_TDMA GPU).
 !!       The solver applies the parallel diagonal dominant (PDD) method
 !!       to independent tridiagonal systems in the Y direction and uses
 !!       a pipelined Thomas kernel for the local systems.
