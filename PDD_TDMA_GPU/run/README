@@ -1,0 +1,24 @@
+!>======================================================================
+!!    RUN DIRECTORY
+!!======================================================================
+!!
+!!    tdma.in contains the runtime input parameters. The executable is
+!!    created here by the project build.
+!!
+!!    Run from this directory so the executable can find tdma.in:
+!!       mpirun -np <number_of_gpus> ./tdma_v2026_PDD
+!!
+!!    Input parameters in tdma.in:
+!!       GPU count       Must match the MPI process count.
+!!       Grid dimensions Number of cells in x, y, and z.
+!!       Goal timestep  Number of TDMA example iterations.
+!!       dump            0: standard output; 1: timing; 2: PDD diagnostics.
+!!       batch_size      0: automatic; nonzero: fixed number of k planes
+!!                       processed per batch. Its maximum is n3m, the
+!!                       number of grid cells in the z direction.
+!!       coef            Coefficient alpha in I - coef*d^2/dy^2.
+!!       xl, yl, zl      Domain lengths in x, y, and z.
+!!       grid_alpha     Stretching parameter for the nonuniform y grid.
+!!       tile_dim       CUDA tile dimension for the grid transposes.
+!!
+!!======================================================================
