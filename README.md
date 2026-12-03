@@ -54,7 +54,7 @@ mpirun -np <number_of_gpus> ./tdma_v2026_PDD
 Each library includes an example driver in `examples/`, a runtime input file in `run/`, and a
 README in `run/` describing the input parameters. After `make`, the executable is placed in `run/`.
 
-| Library | Example problem | Grid | TDMA example direction | Input file | Output |
+| Library | Example problem | Grid | TDMA direction | Input file | Output |
 |---|---|---|---|---|---|
 | PDD_TDMA_CPU | Ax = b with random diagonally dominant coefficients (a = 0.1·rand, b = 1, c = 0.1·rand) and a random exact solution x; b is built from x | No physical grid: an nx×ny×nz index array (no grid spacing involved), distributed over npx×npy×npz processes | x, y or z (selected by `dir` in `input.dat`; 3D process decomposition) | `run/input.dat` | Maximum absolute error, max \|x − x_exact\| |
 | PDD_TDMA_GPU | y-direction systems from I − coef·d²/dy², with exact solution f(x,y,z) = x + 2y + 3z | Uniform in x and z; nonuniform (hyperbolic-tangent) in y | y (1D slab decomposition in y) | `run/tdma.in` | Maximum relative error, max \|x / x_exact − 1\| (the mean absolute error is also printed) |
