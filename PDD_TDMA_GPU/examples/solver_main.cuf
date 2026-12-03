@@ -1,0 +1,193 @@
+!>%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+!!
+!!    THE MAIN CODES FOR THE PDD_TDMA EXAMPLE SOLVER
+!!
+!!%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+module m_solver_main
+
+use m_precision
+contains
+!>======================================================================
+subroutine solver_main( ntime )
+
+   use global_host
+   use global_dev
+   use cudafor
+   use nvtx
+   use mpi
+   use m_tdma
+   implicit none
+   integer(i4), intent(in) :: ntime
+   real(r8) :: t1
+   !---------------------------------------------------------------------
+
+   !>------------------------------------
+   !! Generate 3D data for example case
+   !!------------------------------------
+   call example_generate_variable
+
+   !>------------------------------------
+   !! PDD_TDMA
+   !!------------------------------------
+   if (dump == 1) t1 = MPI_Wtime()
+   call nvtxStartRange('TDMA')
+   call tdma_main
+   call nvtxEndRange
+   if (dump == 1 .and. rank == 0) write(*,102) MPI_Wtime() - t1
+
+   !>------------------------------------
+   !! Calculate maximum error
+   !!------------------------------------
+   call example_calc_error
+
+   102 format(' TDMA execution time   ',f38.6,' s')
+
+end subroutine
+
+!>======================================================================
+subroutine example_generate_variable
+
+   use global_host, only: rank, n1m, n2m, n2md, n3m, coef
+   use global_dev,  only: d_rsh, d_exact_soln, d_vdy, d_fixjl, d_fixju, &
+                          d_xmp, d_ymp, d_zmp, NSstream, checkstat
+   use cudafor
+   implicit none
+   integer(i4) :: i, j, k, jg, idx
+   real(r8) :: fixl, fixu, mask, hdy, coef_kernel
+   real(r8) :: exact_l, exact_c, exact_u
+   !---------------------------------------------------------------------
+
+   coef_kernel = coef
+   call checkstat( cudaStreamSynchronize(NSstream) )
+
+   !$cuf kernel do(3) <<<*,*,stream=NSstream>>>
+   do j = 1, n2md
+      do k = 1, n3m
+         do i = 1, n1m
+            idx = i + n1m*(k-1) + n1m*n3m*(j-1)
+            jg = j + n2md*rank
+            exact_c = d_xmp(i) + 2.0_r8*d_ymp(jg) + 3.0_r8*d_zmp(k)
+            exact_l = exact_c
+            exact_u = exact_c
+            if (jg > 1) then
+               exact_l = d_xmp(i) + 2.0_r8*d_ymp(jg-1) + &
+                         3.0_r8*d_zmp(k)
+            endif
+            if (jg < n2m) then
+               exact_u = d_xmp(i) + 2.0_r8*d_ymp(jg+1) + &
+                         3.0_r8*d_zmp(k)
+            endif
+
+            fixl = d_fixjl(j)
+            fixu = d_fixju(j)
+            mask = (1.0_r8-fixl)*(1.0_r8-fixu)
+            hdy = 0.5_r8*(d_vdy(jg)+d_vdy(jg+1))
+
+            d_exact_soln(idx) = exact_c
+            d_rsh(idx) = exact_c + coef_kernel*mask/hdy * &
+                          ((exact_c-exact_l)/d_vdy(jg) + &
+                           (exact_c-exact_u)/d_vdy(jg+1))
+         enddo
+      enddo
+   enddo
+
+   call checkstat( cudaStreamSynchronize(NSstream) )
+
+end subroutine
+
+!>======================================================================
+!! Calculate the maximum relative error
+!!======================================================================
+subroutine example_calc_error
+
+   use global_host, only: n1m, n2md, n3m, rank
+   use global_dev,  only: d_rsh, d_exact_soln, NSstream, checkstat
+   use cudafor
+   use mpi
+   implicit none
+   integer(i8) :: ncell_local, count_global
+   real(r8), device :: d_error_max, d_error_sum
+   real(r8) :: h_error_max, h_error_sum, error_max, error_mean
+   integer(i8) :: count_local
+   integer :: ierr
+   type(dim3) :: grid, block
+   !---------------------------------------------------------------------
+
+   ncell_local = int(n1m,i8)*int(n2md,i8)*int(n3m,i8)
+   grid = dim3(1,1,1)
+   block = dim3(256,1,1)
+   call example_error_stats <<< grid, block, 0, NSstream >>> &
+        (d_rsh,d_exact_soln,int(ncell_local,i4),d_error_max,d_error_sum)
+   call checkstat( cudaMemcpyAsync(h_error_max,d_error_max,1,NSstream) )
+   call checkstat( cudaMemcpyAsync(h_error_sum,d_error_sum,1,NSstream) )
+   call checkstat( cudaStreamSynchronize(NSstream) )
+   count_local = ncell_local
+
+   call MPI_Allreduce(h_error_max,error_max,1,MPI_DOUBLE_PRECISION, &
+                      MPI_MAX,MPI_COMM_WORLD,ierr)
+   call MPI_Allreduce(h_error_sum,error_mean,1,MPI_DOUBLE_PRECISION, &
+                      MPI_SUM,MPI_COMM_WORLD,ierr)
+   call MPI_Allreduce(count_local,count_global,1,MPI_INTEGER8, &
+                      MPI_SUM,MPI_COMM_WORLD,ierr)
+   error_mean = error_mean/real(count_global,r8)
+
+   if (rank == 0) write(*,'(a,e32.6)') &
+      ' Maximum error ratio                 ', error_max
+   if (rank == 0) write(*,'(a,e32.6)') &
+      ' Average absolute error              ', error_mean
+
+end subroutine
+
+!>======================================================================
+!! Reduce maximum relative and mean absolute solution errors on the GPU.
+!!======================================================================
+attributes(global) subroutine example_error_stats(solution, exact, n, &
+                                                   max_error, error_sum)
+
+   implicit none
+   integer(i4), value, intent(in) :: n
+   real(r8), device, intent(in) :: solution(*), exact(*)
+   real(r8), device, intent(out) :: max_error, error_sum
+   integer(i4) :: tid, idx, stride
+   real(r8) :: local_max, absolute_error, error_ratio, local_sum
+   real(r8), shared :: shared_max(256), shared_sum(256)
+   !---------------------------------------------------------------------
+
+   tid = threadIdx%x
+   local_max = 0.0_r8
+   local_sum = 0.0_r8
+   do idx = tid, n, blockDim%x
+      absolute_error = abs(solution(idx)-exact(idx))
+      if (abs(exact(idx)) > tiny(1.0_r8)) then
+         error_ratio = absolute_error/abs(exact(idx))
+      elseif (absolute_error > 0.0_r8) then
+         error_ratio = huge(1.0_r8)
+      else
+         error_ratio = 0.0_r8
+      endif
+      local_max = max(local_max,error_ratio)
+      local_sum = local_sum + absolute_error
+   enddo
+
+   shared_max(tid) = local_max
+   shared_sum(tid) = local_sum
+   call syncthreads()
+
+   stride = blockDim%x/2
+   do while (stride > 0)
+      if (tid <= stride) then
+         shared_max(tid) = max(shared_max(tid),shared_max(tid+stride))
+         shared_sum(tid) = shared_sum(tid) + shared_sum(tid+stride)
+      endif
+      call syncthreads()
+      stride = stride/2
+   enddo
+
+   if (tid == 1) then
+      max_error = shared_max(1)
+      error_sum = shared_sum(1)
+   endif
+
+end subroutine
+!>======================================================================
+end module
