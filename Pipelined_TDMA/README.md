@@ -15,8 +15,8 @@ using separate CUDA streams. The batch size is selected by a pre-computation ste
 
 | Folder | Local (single-GPU) solver | Pivoting |
 |---|---|---|
-| [`Pipelined_TDMA_pivot`](./Pipelined_TDMA_pivot) | p-LU: batched LU factorization (Appendix A of the paper) | Yes — for general tridiagonal systems |
-| [`Pipelined_TDMA_nopivot`](./Pipelined_TDMA_nopivot) | p-Thomas-manual: manually implemented parallel Thomas algorithm (Appendix A of the paper) | No — faster, for (weakly) diagonally dominant systems |
+| [`Pipelined_TDMA_pivot`](./Pipelined_TDMA_pivot) | `cusparseDgtsvInterleavedBatch` with algorithm option 1 (p-LU in Appendix A of the paper) | Yes — for general tridiagonal systems |
+| [`Pipelined_TDMA_nopivot`](./Pipelined_TDMA_nopivot) | Manually implemented parallel Thomas algorithm (p-Thomas-manual in Appendix A of the paper) | No — faster, for (weakly) diagonally dominant systems |
 
 Both variants share the same layout:
 
