@@ -1,0 +1,228 @@
+!>%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+!!
+!!    SUBROUTINES FOR INITIALIZATION
+!!
+!!    CONTAINS
+!!       > read_infile
+!!       > check_infile
+!!       > init_device
+!!
+!!%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+module m_initialize
+
+use m_precision
+contains
+!>======================================================================
+subroutine read_infile( infile, ngpu )
+
+   use global_host
+   use strings
+   use mpi
+   implicit none
+   character(len=*), intent(in) :: infile
+   integer(i4), intent(inout) :: ngpu
+   !-------------------------------------
+   character(len=4) :: dummy
+   character(len=200) :: rline
+   character(len=10) :: args(64)
+   integer(i4) :: fh
+   integer(i4) :: nargs
+   integer(i4) :: i, ierr
+   !-------------------------------------
+
+   fh = 11
+   open(fh,file=infile)
+
+   read(fh,900) dummy   !<--strings are read as dummy and discarded
+   read(fh,900) dummy
+   read(fh,900) dummy
+   read(fh,900) dummy
+   read(fh,900) dummy
+
+   !>--GPU ID
+   read(fh,'(a)') rline
+   call parse(rline,' ',args,nargs)
+   read(args(1),*) ngpu
+   read(fh,900) dummy
+   read(fh,900) dummy
+   allocate(igpu(0:ngpu))
+	do i=1,ngpu
+      igpu(i-1) = i-1
+   enddo
+
+
+   !>--Grid dimension
+   read(fh,'(a)') rline
+   call parse(rline,' ',args,nargs)
+   read(args(1),*) n1m
+   read(args(2),*) n2m
+   read(args(3),*) n3m
+   read(fh,900) dummy
+   read(fh,900) dummy
+
+   !>--Goal timestep
+   read(fh,'(a)') rline
+   call parse(rline,' ',args,nargs)
+   read(args(1),*) ntif
+   read(fh,900) dummy
+   read(fh,900) dummy
+
+   !>--Parameters
+   read(fh,900) dummy
+   read(fh,'(2i10)') dump, batch_size
+   read(fh,900) dummy
+   read(fh,'(4e10.6)') xl, yl, zl, grid_alpha
+   read(fh,900) dummy
+   read(fh,'(1i10)') tile_dim
+
+	if (xl< 0) xl= -xl*2*pi
+	if (yl< 0) xl= -yl*2*pi
+	if (zl< 0) zl= -zl*2*pi
+
+   close(fh)
+
+  900 format(a4)
+
+end subroutine
+
+!>======================================================================
+!!    Dump/check infile information
+!!======================================================================
+subroutine check_infile( infile )
+
+   use global_host
+   use mpi
+   implicit none
+   character(len=*), intent(inout) :: infile
+
+   integer(i4) :: ntile, ierr
+   character(len=7)  :: cN1M, cNTII, cNTIF
+
+   dump_infile: if (rank == 0) then
+
+      write(*,'(a)') &
+      ' ************************'// &
+      ' Read '// infile // &
+      ' ************************'
+
+	   !>--Major parameters
+      write(cN1M,	'(I7)')   n1m!Convert to strings
+      write(cNTII,'(I7)')   ntii+1 
+      write(cNTIF,'(I7)')   ntif
+	   !------------------------------------
+      write(*,*)
+      write(*,'(2x,a)') '[ Grid collocation ]'
+      write(*,'(2x,a,7x,a,7x,a)') 'n1m','n2m','n3m'
+      write(*,'(2x,a,3x,i3,7x,i3)') adjustL(cN1M), n2m, n3m
+	   !------------------------------------
+      write(*,*)
+      write(*,'(2x,a)') '[ Timestep ]'
+      write(*,'(2x,a,6x,a)') 'ntii','ntif'
+      write(*,'(2x,a,3x,a)') adjustL(cNTII), adjustL(cNTIF)
+	   !------------------------------------
+
+	   !>--Parameter
+	   !------------------------------------
+      write(*,'(2x,a)') '[ Parameters ]'
+	   !------------------------------------
+      write(*,'(2x,a)') &
+            'dump'
+      write(*,'(2xi1)') &
+            dump
+	   !------------------------------------
+      write(*,'(2x,a,8x,a,8x,a,8x,a)') &
+            'xl','yl','zl','grid_alpha'
+      write(*,'(2x,e8.2,2x,e8.2,2x,e8.2)') &
+            xl, yl, zl, grid_alpha
+	   !------------------------------------
+      write(*,'(2x,a)') &
+            'tile_dim'
+      write(*,'(2x,i2)') &
+            tile_dim
+      write(*,*)
+
+   endif dump_infile
+
+   !>--Check GPU tile size
+   if (tile_dim < block_rows) then
+      if (rank==0) write(0,'(a,i3,a,/)') &
+            ' ERROR READIN: BLOCK_ROWS SHOULD NOT EXCEED TILE_DIM!'
+      call MPI_Abort(MPI_COMM_WORLD,4,ierr)
+   endif
+   !>--Check domain size of each device (should be greater than TILE_DIM)
+   ntile = tile_dim*nprocs
+   if (n1m < tile_dim .or. n2m < ntile .or. n3m < tile_dim) then
+      if (rank==0) &
+         write(*,'(a,i3,a,/)') &
+               ' ERROR READIN: DOMAIN SIZE SHOULD BE GREATER THAN ',NTILE,'!'
+      call MPI_Abort(MPI_COMM_WORLD,5,ierr)
+   else
+      if (mod(n1m,tile_dim) /= 0) then
+         if (rank==0) &
+            write(*,'(a,i3,a,/)') &
+                  ' ERROR READIN: N1M SHOULD BE A MULTIPLE OF ',TILE_DIM,'!'
+         call MPI_Abort(MPI_COMM_WORLD,6,ierr)
+      elseif (mod(n2m,ntile) /= 0) then
+         if (rank==0) &
+            write(*,'(a,i3,a,/)') &
+                  ' ERROR READIN: N2M SHOULD BE A MULTIPLE OF ',NTILE,'!'
+         call MPI_Abort(MPI_COMM_WORLD,6,ierr)
+   	endif
+   endif
+
+   !>--Check # of OpenMP threads
+
+   call MPI_Barrier(MPI_COMM_WORLD, ierr)
+
+end subroutine
+
+!>======================================================================
+!!    Initialize MPI and set target GPUS
+!!======================================================================
+subroutine init_device( ngpu )
+
+   use global_host, only: rank, nprocs, igpu, dump_version
+   use global_dev, only: checkstat
+   use cudafor
+   use mpi
+   implicit none
+   integer(i4), intent(in)  :: ngpu
+   !------------------------------------
+   character(len=40) :: mv2_var
+   type(cudaDeviceProp) :: prop
+   integer(i4) :: ndevice
+   integer(i4) :: id,ierr
+   !------------------------------------
+
+   !>================== START MPI ====================
+   call MPI_Init( ierr )
+   call MPI_Comm_rank( MPI_COMM_WORLD, rank, ierr )
+   call MPI_Comm_size( MPI_COMM_WORLD, nprocs, ierr )
+
+   !>--Information of all available GPUs
+   if (rank == 0) then
+      call checkstat( cudaGetDeviceCount(ndevice) )
+      call dump_version
+      do id=0,ndevice-1
+         call checkstat( cudaGetDeviceProperties(prop,id) )
+         write(*,'("  Device ",I2,": ",A)') id,trim(prop%name)
+         write(*,'("    - Compute capability: ",I0,".",I0)') prop%major,prop%minor
+         write(*,'("    - Num. of multiprocessors: ",I0)') prop%multiProcessorCount
+         write(*,*)
+      enddo
+      write(*,*)
+   endif
+
+   !>--Set target device
+   if (nprocs == ngpu) then
+      call checkstat( cudaSetDevice(igpu(rank)) )
+   else
+      write(0,'(a,i0,/)') &
+         ' Error init_device:  invalid number of processors, np=',nprocs
+      call MPI_Abort(MPI_COMM_WORLD,10,ierr)
+   endif
+
+end subroutine
+
+!>======================================================================
+end module

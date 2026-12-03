@@ -1,0 +1,140 @@
+!>%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+!!
+!!    THE MAIN CODES FOR THE PIPELINED_TDMA EXAMPLE SOLVER
+!!
+!!%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+module m_solver_main
+
+use m_precision
+contains
+!>======================================================================
+subroutine solver_main
+
+   use global_host
+   use global_dev
+   use cudafor
+   use nvtx
+   use mpi
+   use m_tdma
+   implicit none
+   real(r8) :: t1
+
+   !>------------------------------------
+   !! Generate 3D data for example case
+   !!------------------------------------
+	call example_generate_variable
+
+   !>------------------------------------
+   !!     		Pipelined_TDMA
+   !!------------------------------------
+	if (dump == 1) t1 = MPI_Wtime()	
+   call nvtxStartRange('TDMA')
+	call tdma_main
+   call nvtxEndRange
+   if (dump == 1 .and. rank == 0) write(*,103) MPI_Wtime() - t1
+
+   !>------------------------------------
+   !! Calculate maximum error
+   !!------------------------------------
+	call example_calc_error
+
+  103 format(' TDMA execution time  	   ',f38.6,' s')
+
+end subroutine
+
+!>======================================================================
+subroutine example_generate_variable
+
+   use global_host, only: ntime, n1m, n2md, n3m, rank
+   use global_dev,  only: d_ccap, d_soln, x => d_xmp, y => d_ymp, z => d_zmp, &
+								  NSstream, checkstat
+   use cudafor
+   use mpi
+	use m_ran_gen
+   implicit none
+   real(r8) :: a,b,c
+   integer(i4) :: i, j, k, idx, jg
+   integer(i4), save :: iseed
+   !---------------------------------
+
+   !>--Random Coeficient for variable ay^2 + by + c
+	if (ntime == 1) then
+		iseed = -1 
+		a = ranf(iseed)
+		iseed = 0
+	endif
+   a = 1 + ranf(iseed)
+   b = 1 + ranf(iseed)
+   c = 1 + ranf(iseed)
+
+   call checkstat( cudaStreamSynchronize(NSstream) )
+
+   !$cuf kernel do(3) <<<*,*,stream=NSstream>>>
+   do k=1,n3m
+      do i=1,n1m
+         do j=1,n2md
+            jg = j + n2md*rank
+            idx = j + n2md*(i-1) + n2md*n1m*(k-1)
+            d_soln(idx) &
+               = dcmplx( x(i) * (a*y(jg)**2 + b*y(jg) + c) * z(k), 0 )
+            d_ccap(idx) &
+               = dcmplx( x(i) * 2*a * z(k), 0 )
+         enddo
+      enddo
+   enddo
+
+end subroutine
+!>======================================================================
+subroutine example_calc_error
+
+   use global_host, only: ntime, n1m, n2md, n3m, rank
+   use global_dev,  only: d_ccap, d_soln, x => d_xmp, y => d_ymp, z => d_zmp, &
+								  NSstream, checkstat
+   use cudafor
+   use mpi
+   implicit none
+   integer(i4) :: i, j, k, idx, jg
+   real(r8), device :: d_error
+   real(r8) :: h_error, error_max
+   integer :: ierr
+	real(r8) :: tmp(n2md) 
+   !---------------------------------
+
+   !$cuf kernel do(3) <<<*,*,stream=NSstream>>>
+   do k=1,n3m
+      do i=1,n1m
+         do j=1,n2md
+            jg = j + n2md*rank
+            idx = j + n2md*(i-1) + n2md*n1m*(k-1)
+            d_soln(idx) &
+               = real(d_ccap(idx))/real(d_soln(idx)) - 1d0
+         enddo
+      enddo
+   enddo
+   call checkstat( cudaStreamSynchronize(NSstream) )
+
+   d_error = 0.0_r8
+   !$cuf kernel do(3) <<<*,*,stream=NSstream>>>
+   do k=1,n3m
+      do i=1,n1m
+         do j=1,n2md
+            jg = j + n2md*rank
+            idx = j + n2md*(i-1) + n2md*n1m*(k-1)
+            d_error &
+               = amax1(abs(d_soln(idx)),d_error)
+         enddo
+      enddo
+   enddo
+   call checkstat( cudaMemcpyAsync(h_error,d_error,1,NSstream) )
+   call checkstat( cudaStreamSynchronize(NSstream) )
+
+   call MPI_Barrier( MPI_COMM_WORLD, ierr )
+   call MPI_Allreduce( h_error, error_max, 1, MPI_DOUBLE_PRECISION, &
+                       MPI_MAX, MPI_COMM_WORLD, ierr )
+	if (rank == 0) write(*,'(a,e32.6)') &
+   ' Maximum error ratio				     ', error_max
+
+
+end subroutine
+!>======================================================================
+end module

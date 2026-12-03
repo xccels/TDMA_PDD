@@ -1,0 +1,215 @@
+!>%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+!!
+!!    GEOMETRY AND MESH CONSTRUCTION
+!!
+!!    CONTAINS
+!!       > READGRID
+!!       > INDICES
+!!       > IJFIX
+!!       > MESHES
+!!       > PHYSPOS
+!!
+!!%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+module m_geometry
+
+use m_precision
+contains
+!>======================================================================
+subroutine geometry_config
+
+   use global_host
+   implicit none
+
+	call makegrid
+   call indices
+   call ijfix
+   call meshes
+
+end subroutine
+
+!>======================================================================
+!!  Subroutine that make geometry
+!!  y-direction grid is generated based on hyperbolic tanget function
+!!  x,z-direction : uniform grid spacing
+!!  Grid location can be changed, if you want
+!!======================================================================
+subroutine makegrid
+
+   use global_host
+   implicit none
+   integer(i4) :: i, j, k, nn
+   real(r8) :: xi
+   character(len=4) :: dummy
+      
+   !>--Create X grid
+   do i=1,n1
+		x(i) = xl * (i-1)/n1m
+   enddo
+
+   !>--Create Y grid
+   do j=2,n2-1
+		xi = -1d0 + 2d0*(j-1)/n2m
+		y(j) = yl/2d0 * (1d0/grid_alpha*tanh(xi*atanh(grid_alpha))+1d0)
+	enddo
+	y(1)  = 0d0
+	y(n2) = yl
+
+   !>--Create Z grid
+   do k=1,n3
+      z(k) = zl*real(k-1)/real(n3m)
+   enddo
+
+   xl = x(n1)-x(1)
+   yl = y(n2)-y(1)
+
+   if (rank == 0) then
+      print *,'Domain lengths'
+      write(*,'(3x,a,f0.6)') '- XL =  ',xl
+      write(*,'(3x,a,f0.6)') '- YL =  ',yl
+      write(*,'(3x,a,f0.6)') '- ZL =  ',zl
+      print *
+   endif
+
+end subroutine
+
+!>======================================================================
+subroutine indices
+
+   use global_host
+   implicit none
+   integer(i4) :: i, j, k
+
+   !>--Wall-normal direction (y)
+   do j=1,n2m
+      jpv(j)=j+1
+      jppv(j)=j+1
+      jmv(j)=j-1
+      jmmv(j)=j-1
+   enddo
+   jpv(n2m)=n2m
+   jmv(1)=1
+
+end subroutine
+
+!>======================================================================
+subroutine ijfix
+
+   use global_host
+   use global_dev
+   implicit none
+   integer(i4) :: i, j
+
+   !>-------
+   !! Y-DIR
+   !!-------
+   ngpus: if (nprocs == 1) then
+      !$cuf kernel do(1) <<<*,*>>>
+      do j=1,n2m
+         if (j==1) then
+            d_fixjl(j)=1.
+         elseif (j==n2m) then
+            d_fixju(j)=1.
+         else
+            d_fixjl(j)=0.
+            d_fixju(j)=0.
+         endif
+      enddo
+   else
+      if (rank == 0) then             !<--left-most rank
+         !$cuf kernel do(1) <<<*,*>>>
+         do j=1,n2md
+            if (j==1) then
+               d_fixjl(j)=1.
+               d_fixju(j)=0.
+            else
+               d_fixjl(j)=0.
+               d_fixju(j)=0.
+            endif
+         enddo
+      elseif (rank == nprocs-1) then  !<--right-most rank
+         !$cuf kernel do(1) <<<*,*>>>
+         do j=1,n2md
+            if (j==n2md) then
+               d_fixjl(j)=0.
+               d_fixju(j)=1.
+            else
+               d_fixjl(j)=0.
+               d_fixju(j)=0.
+            endif
+         enddo
+      else
+         !$cuf kernel do(1) <<<*,*>>>
+         do j=1,n2md
+            d_fixjl(j)=0.
+            d_fixju(j)=0.
+         enddo
+      endif
+   endif ngpus
+
+end subroutine
+
+!>======================================================================
+subroutine meshes
+
+   use global_host
+   implicit none
+   integer(i4) :: i, j, k
+
+   !>--Z mesh
+   sdz=zl/real(n3m)
+   sdzi=1./sdz
+
+   !>--X mesh
+   do i=1,n1m
+      sdx(i)=x(i+1)-x(i)
+   enddo
+   do i=2,n1m
+      vdx(i)=0.5*(sdx(i)+sdx(i-1))
+   enddo
+	vdx(1)=0.5*sdx(1)       !<--inlet
+	vdx(n1)=0.5*sdx(n1m)    !<--outlet
+
+   do i=1,n1m
+      ssdx(i)=1./sdx(i)
+      vvdx(i)=1./vdx(i)
+   enddo
+   vvdx(n1)=1./vdx(n1)
+
+   !>--Y mesh
+   do j=1,n2m
+      sdy(j)=y(j+1)-y(j)
+   enddo
+   do j=2,n2m
+      vdy(j)=0.5*(sdy(j)+sdy(j-1))
+   enddo
+   vdy(1)=0.5*sdy(1)       !<--lower wall
+   vdy(n2)=0.5*sdy(n2m)    !<--upper wall
+   do j=1,n2m
+      hdy(j)=0.5*(vdy(j)+vdy(j+1))
+   enddo
+
+   do j=1,n2m
+      ssdy(j)=1./sdy(j)
+      vvdy(j)=1./vdy(j)
+      hhdy(j)=1./hdy(j)
+   enddo
+   vvdy(n2)=1./vdy(n2)
+
+	!--------------------------------------
+	!>--X cell
+   do i=1,n1m
+      xmp(i)=x(i)+sdx(i)/2
+   enddo
+	!>--Y cell
+   do j=1,n2m
+      ymp(j)=y(j)+sdy(j)/2
+   enddo
+	!>--Z cell
+   do k=1,n3m
+      zmp(k)=z(k)+sdz/2
+   enddo
+
+end subroutine
+
+!>======================================================================
+end module
