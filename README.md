@@ -48,7 +48,7 @@ cd PDD_TDMA_CPU/run && mpirun -np 8 ./tdma_pdd_cpu
 # PDD_TDMA_GPU  (GPU count in tdma.in must match the MPI process count)
 cd PDD_TDMA_GPU/run && mpirun -np <number_of_gpus> ./tdma_v2026_PDD
 
-# Pipelined_TDMA  (pivot: p-LU, nopivot: p-Thomas-manual)
+# Pipelined_TDMA  (single-GPU TDMA solver -- pivot: cusparseDgtsvInterleavedBatch with algorithm option 1, nopivot: parallel Thomas algorithm)
 cd Pipelined_TDMA/Pipelined_TDMA_pivot/run   && mpirun -np <number_of_gpus> ./tdma_v0201_pLU
 cd Pipelined_TDMA/Pipelined_TDMA_nopivot/run && mpirun -np <number_of_gpus> ./tdma_v0201_pThomasManual
 ```
