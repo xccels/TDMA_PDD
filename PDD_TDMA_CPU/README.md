@@ -1,6 +1,6 @@
 # TDMA_PDD_CPU: Multi-dimensional Diagonal Dominant Tridiagonal Matrix Algorithm Library
 ![](https://img.shields.io/badge/Fortran-Fortran_90-blue.svg)
-[![](https://img.shields.io/badge/docs-passing-green.svg)](https://xccels.github.io/Pipelined_PDD_TDMA)
+[![](https://img.shields.io/badge/docs-passing-green.svg)](https://xccels.github.io/TDMA_PDD)
 ![](https://img.shields.io/badge/license-BSD_3--Clause-blue.svg)
 This library provides efficient parallel computation for multidimensional TDMA.
 
@@ -26,8 +26,8 @@ The PDD algorithm, proposed by Sun et al. (1989), is a method for solving TDMA o
 The repository can be cloned as follows (this library is in the `PDD_TDMA_CPU` folder):
 
 ```
-git clone https://github.com/xccels/Pipelined_PDD_TDMA.git
-cd Pipelined_PDD_TDMA/PDD_TDMA_CPU
+git clone https://github.com/xccels/TDMA_PDD.git
+cd TDMA_PDD/PDD_TDMA_CPU
 ```
 Alternatively, the source files can be downloaded through github menu 'Download ZIP'.
 
