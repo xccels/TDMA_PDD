@@ -1,0 +1,428 @@
+!>%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+!!
+!!    Tri-Diagonal Matrix Algorithm (TDMA)
+!!       > TRIDIAGONAL MATRIX INVERSION IN Y DIRECTION
+!!
+!!    CONTAINS
+!!       > tdma_main
+!!          > configure_tdmdiag (configure tridiagonal matrix entries)
+!!          > check_pdd_accuracy (check the PDD coefficient condition)
+!!          > report_pdd_accuracy (report the condition over all batches)
+!!
+!!%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+module m_tdma
+
+use m_precision
+use cudafor
+contains
+!>======================================================================
+!!       Y-DIR: Parallel tridiagonal matrix inversion in multi-GPUs.
+!!              (using PDD algorithm)
+!!======================================================================
+subroutine tdma_main
+
+   use global_host, only: rank, dump, &
+                          n1m, n2md, n3m, &
+                          tile_dim, block_rows, padding
+   use global_dev, only: d_rsh, d_a, d_b, d_c, d_gj, NSstream, checkstat
+   use cudafor
+   use nvtx
+   use mpi
+   use m_batch
+   use m_pdd
+   implicit none
+   !---------------------------------------------------------------------
+   integer(i4) :: i, idx
+   integer(i4) :: kid, kfin, kres
+   integer(i4) :: k
+   integer(i4) :: matsize, coeff_size, coeff_batch
+   integer(i4) :: smem
+   type(dim3) :: grid, block
+   real(r8) :: t1, t2
+   real(r8) :: t_trdiagy, t_confy
+   real(r8) :: pdd_diag_ratio
+   integer(i4) :: pdd_diag_valid
+   integer(i4) :: pdd_sign_valid
+   !---------------------------------------------------------------------
+
+   !>--Clock initialization
+   t_trdiagy = 0.
+   t_confy = 0.
+   pdd_diag_ratio = 0.0_r8
+   pdd_diag_valid = 1
+   pdd_sign_valid = 1
+
+   !>--Batch parameters
+   kfin = kfin_m
+   kres = kres_m
+
+   !>===================================================================
+   !!                        ADI IN Y-DIRECTION
+   !!     INVERT (I-A2) TO UPDATE RSH WITH THE INTERMEDIATE VELOCITY
+   !!===================================================================
+   call nvtxStartRange("TDMA",2)
+
+   kloop: do kid=1,kfin
+
+      matsize = n1m*n2md*kbatch_m
+      coeff_batch = kbatch_m
+      coeff_size = n1m*n2md*coeff_batch
+      call configure_tdmdiag(coeff_batch, pdd_diag_ratio, pdd_diag_valid, &
+                             pdd_sign_valid)
+
+      !>-------------------------------------------
+      !! Extract slices from rhs(i,k,j) -> gj(i,kbatch,j)
+      !!-------------------------------------------
+      t1 = MPI_Wtime()
+      grid  = dim3( n1m/tile_dim, n2md/tile_dim, kbatch_m )
+      block = dim3( tile_dim, block_rows, 1 )
+      smem  = ((tile_dim+1)*(tile_dim))*8
+      call configure_gj <<< grid, block, smem, NSstream >>> &
+               ( d_gj( 1 : matsize ), &
+                 d_rsh, n1m, n3m, n2md, kbatch_m, kid, tile_dim)
+      call checkstat( cudaStreamSynchronize(NSstream) )
+      t2 = MPI_Wtime()
+      t_confy = t_confy + (t2-t1)
+
+      !>---------------------------------------------
+      !! ADI-Y: Invert TDMAs using the PDD algorithm
+      !!---------------------------------------------
+      t1 = MPI_Wtime()
+      call pdd_main( d_a(1:coeff_size), d_b(1:coeff_size), &
+                     d_c(1:coeff_size), &
+                     d_gj, n2md, n1m, kbatch_m )
+      call checkstat( cudaStreamSynchronize(NSstream) )
+      t2 = MPI_Wtime()
+      t_trdiagy = t_trdiagy + (t2-t1)
+
+      !>--------------------------------------------------------------------------
+      !! Copy gj(i,kbatch,j) -> rsh(i,k,j) to store the intermediate velocity
+      !!--------------------------------------------------------------------------
+      t1 = MPI_Wtime()
+      grid  = dim3( n2md/tile_dim, n1m/tile_dim, kbatch_m )
+      block = dim3( tile_dim, block_rows, 1 )
+      smem  = ((tile_dim+1)*(tile_dim))*8
+      call calc_gj_to_rsh <<< grid, block, smem, NSstream >>> &
+                  ( d_rsh, d_gj( 1 : matsize ), &
+                    n3m, 1, 1, &
+                    n2md, n1m, kbatch_m, kid, tile_dim )
+      call checkstat( cudaStreamSynchronize(NSstream) )
+      t2 = MPI_Wtime()
+      t_confy = t_confy + (t2-t1)
+
+   enddo kloop
+
+
+!1----------------------------------------------------------------------------------------
+   !>---------------------------------------------------------------
+   !! Process the same kloop for remaining k = kfin*kbatch_m+1 ~ n3m
+   !!---------------------------------------------------------------
+   kloop_residual: if (kres /= 0) then
+
+      if (rank == 0 .and. dump == 1) write(*,'(a,i0,a,i0)') &
+         ' k-residual: ',kfin*kbatch_m+1,' - ',n3m
+
+      matsize = n1m*n2md*kres
+      coeff_batch = kres
+      coeff_size = n1m*n2md*coeff_batch
+
+		!>--Configure tridiagonal systems
+      t1 = MPI_Wtime()
+      call configure_tdmdiag(coeff_batch, pdd_diag_ratio, pdd_diag_valid, &
+                             pdd_sign_valid)
+      call checkstat( cudaStreamSynchronize(NSstream) )
+      t2 = MPI_Wtime()
+      t_trdiagy = t_trdiagy + (t2-t1)
+
+      !>-------------------------------------------
+      !! Extract slices from rhs(i,k,j) -> gj(i,kres,j)
+      !!-------------------------------------------
+      t1 = MPI_Wtime()
+      grid  = dim3( n1m/tile_dim, n2md/tile_dim, kres )
+      block = dim3( tile_dim, block_rows, 1 )
+      smem  = ((tile_dim+1)*(tile_dim))*8
+      call configure_gj <<< grid, block, smem, NSstream >>> &
+               ( d_gj( 1 : matsize ), &
+                 d_rsh, n1m, n3m, n2md, kbatch_m, kfin+1, tile_dim)
+      call checkstat( cudaStreamSynchronize(NSstream) )
+      t2 = MPI_Wtime()
+      t_confy = t_confy + (t2-t1)
+
+      !>---------------------------------------------
+      !! ADI-Y: Invert TDMAs using the PDD algorithm
+      !!---------------------------------------------
+      t1 = MPI_Wtime()
+      call pdd_main( d_a(1:coeff_size), d_b(1:coeff_size), &
+                     d_c(1:coeff_size), &
+                     d_gj, n2md, n1m, kres )
+      call checkstat( cudaStreamSynchronize(NSstream) )
+      t2 = MPI_Wtime()
+      t_trdiagy = t_trdiagy + (t2-t1)
+
+      !>--------------------------------------------------------------------------
+      !! Copy gj(i,kres,j) -> rsh(i,k,j) to store the intermediate velocity
+      !!--------------------------------------------------------------------------
+      t1 = MPI_Wtime()
+      grid  = dim3( n2md/tile_dim, n1m/tile_dim, kres )
+      block = dim3( tile_dim, block_rows, 1 )
+      smem  = ((tile_dim+1)*(tile_dim))*8
+      call calc_gj_to_rsh <<< grid, block, smem, NSstream >>> &
+                  ( d_rsh, d_gj( 1 : matsize ), &
+                    n3m, 1, 1, &
+                    n2md, n1m, kbatch_m, kfin+1, tile_dim )
+      call checkstat( cudaStreamSynchronize(NSstream) )
+      t2 = MPI_Wtime()
+      t_confy = t_confy + (t2-t1)
+
+   endif kloop_residual
+
+   if (dump == 2) then
+      call report_pdd_accuracy(pdd_diag_ratio, pdd_diag_valid, pdd_sign_valid)
+   endif
+
+   call nvtxEndRange
+
+
+	if (dump >= 1) then
+      if (rank == 0) then
+      write(*,*) "          ------------------ PDD TDMA -------------------"
+      write(*,'(7X,A,F30.6,A)') "    TRDIAG-Y Time ",t_trdiagy*1000," ms"
+      write(*,'(7X,A,F27.6,A)') "    CONFIGURE Y Time ",t_confy*1000," ms"
+      write(*,*) "          ------------------------------------------------"
+      endif
+   endif
+
+end subroutine
+
+
+
+
+
+!>======================================================================
+!>======================================================================
+!>======================================================================
+!! Configure the tridiagonal coefficients for one k batch.
+!!======================================================================
+subroutine configure_tdmdiag(nk, max_diag_ratio, diag_valid, sign_valid)
+
+   use global_host, only: rank, dump, n1m, n2md, coef
+   use global_dev, only: d_a, d_b, d_c, d_vdy, d_fixjl, d_fixju, NSstream
+   use cudafor
+   implicit none
+   integer(i4), intent(in) :: nk
+   real(r8), intent(inout) :: max_diag_ratio
+   integer(i4), intent(inout) :: diag_valid
+   integer(i4), intent(inout) :: sign_valid
+   integer(i4) :: i, j, k, jg, idx
+   real(r8) :: fixl, fixu, mask, hdy, coef_kernel
+   !---------------------------------------------------------------------
+
+   coef_kernel = coef
+
+   !$cuf kernel do(3) <<<*,*,stream=NSstream>>>
+   do j = 1, n2md
+      do k = 1, nk
+         do i = 1, n1m
+            idx = i + n1m*(k-1) + n1m*nk*(j-1)
+            jg = j + n2md*rank
+            fixl = d_fixjl(j)
+            fixu = d_fixju(j)
+            mask = (1.0_r8-fixl)*(1.0_r8-fixu)
+            hdy = 0.5_r8*(d_vdy(jg)+d_vdy(jg+1))
+
+            d_a(idx) = -coef_kernel*mask/(hdy*d_vdy(jg))
+            d_c(idx) = -coef_kernel*mask/(hdy*d_vdy(jg+1))
+            d_b(idx) = 1.0_r8-d_a(idx)-d_c(idx)
+         enddo
+      enddo
+   enddo
+
+   if (dump == 2) then
+      call check_pdd_accuracy(d_a, d_b, d_c, nk, max_diag_ratio, diag_valid, &
+                              sign_valid)
+   endif
+
+end subroutine
+
+!>======================================================================
+!! Check the even diagonal dominance condition from the PDD coefficients.
+!!======================================================================
+subroutine check_pdd_accuracy(a, b, c, nk, max_diag_ratio, diag_valid, &
+                              sign_valid)
+
+   use global_host, only: n1m, n2md
+   use global_dev, only: NSstream, checkstat
+   use cudafor
+   implicit none
+   real(r8), device, intent(in) :: a(*), b(*), c(*)
+   integer(i4), intent(in) :: nk
+   real(r8), intent(inout) :: max_diag_ratio
+   integer(i4), intent(inout) :: diag_valid
+   integer(i4), intent(inout) :: sign_valid
+   real(r8), allocatable :: h_a(:), h_b(:), h_c(:)
+   real(r8) :: diag_ratio
+   integer(i4) :: i, j, k, idx, stride
+   !---------------------------------------------------------------------
+
+   call checkstat(cudaStreamSynchronize(NSstream))
+   allocate(h_a(n1m*n2md*nk), h_b(n1m*n2md*nk), h_c(n1m*n2md*nk))
+   call checkstat(cudaMemcpy(h_a, a, size(h_a), cudaMemcpyDeviceToHost))
+   call checkstat(cudaMemcpy(h_b, b, size(h_b), cudaMemcpyDeviceToHost))
+   call checkstat(cudaMemcpy(h_c, c, size(h_c), cudaMemcpyDeviceToHost))
+
+   stride = n1m*nk
+   do j = 1, n2md
+      do k = 1, nk
+         do i = 1, n1m
+            idx = i + n1m*(k-1) + stride*(j-1)
+            if (abs(h_b(idx)) > tiny(1.0_r8)) then
+               diag_ratio = 2.0_r8*max(abs(h_a(idx)),abs(h_c(idx)))/abs(h_b(idx))
+            else
+               diag_ratio = huge(1.0_r8)
+            endif
+            max_diag_ratio = max(max_diag_ratio, diag_ratio)
+            if (diag_ratio > 1.0_r8) diag_valid = 0
+
+            if (j > 1 .and. j < n2md-1) then
+               if (h_a(idx+stride)*h_c(idx) <= 0.0_r8) sign_valid = 0
+            endif
+         enddo
+      enddo
+   enddo
+   deallocate(h_a, h_b, h_c)
+
+end subroutine
+
+!>======================================================================
+!! Print the coefficient condition accumulated over all k batches and ranks.
+!!======================================================================
+subroutine report_pdd_accuracy(local_diag_ratio, local_diag_valid, &
+                                local_sign_valid)
+
+   use global_host, only: rank, n2md, nprocs
+   use mpi
+   implicit none
+   real(r8), intent(in) :: local_diag_ratio
+   integer(i4), intent(in) :: local_diag_valid
+   integer(i4), intent(in) :: local_sign_valid
+   real(r8) :: diag_ratio
+   real(r8) :: epsilon_bound, log10_error_bound, pdd_error_bound
+   integer(i4) :: diag_valid, sign_valid
+   integer(i4) :: ierr
+   integer(i4) :: m_local
+   !---------------------------------------------------------------------
+
+   call MPI_Allreduce(local_diag_ratio,diag_ratio,1,MPI_DOUBLE_PRECISION, &
+                      MPI_MAX,MPI_COMM_WORLD,ierr)
+   call MPI_Allreduce(local_diag_valid,diag_valid,1,MPI_INTEGER, &
+                      MPI_MIN,MPI_COMM_WORLD,ierr)
+   call MPI_Allreduce(local_sign_valid,sign_valid,1,MPI_INTEGER, &
+                      MPI_MIN,MPI_COMM_WORLD,ierr)
+
+   if (rank == 0) then
+      write(*,'(a)') ' PDD coefficient check over all k batches'
+      write(*,'(a,t43,e16.8)') &
+         '   q = max 2*max(|a|,|c|)/|b|',diag_ratio
+      m_local = n2md
+
+      if (nprocs == 1) then
+         write(*,'(a,t43,es16.8)') '   PDD error bound',0.0_r8
+         write(*,'(t21,a)') 'no rank interfaces (ngpu=1)'
+      elseif (diag_valid == 1 .and. sign_valid == 1) then
+         if (diag_ratio == 0.0_r8) then
+            pdd_error_bound = 0.0_r8
+            log10_error_bound = -huge(1.0_r8)
+         else
+            epsilon_bound = 2.0_r8/diag_ratio - 2.0_r8
+            log10_error_bound = -log10(real(m_local+1,r8)) - &
+                                real(m_local,r8)* &
+                                log10(1.0_r8+epsilon_bound/4.0_r8)
+            if (log10_error_bound < log10(tiny(1.0_r8))) then
+               pdd_error_bound = 0.0_r8
+            else
+               pdd_error_bound = 10.0_r8**log10_error_bound
+            endif
+         endif
+
+         write(*,'(a,t43,es16.8)') '   PDD error bound',pdd_error_bound
+         if (diag_ratio == 0.0_r8 .or. &
+             log10_error_bound < log10(epsilon(1.0_r8))) then
+            write(*,'(t19,a)') 'below machine precision'
+         endif
+      else
+         write(*,'(a,t43,a)') '   PDD error bound','unavailable'
+         if (diag_valid == 0) write(*,'(t14,a)') &
+            'not diagonally dominant (q > 1)'
+         if (sign_valid == 0) write(*,'(t9,a)') &
+            'at least one pair has a_{i+1}c_i <= 0'
+      endif
+   endif
+
+end subroutine
+
+!! Extract the k batch: rhs(i,k,j) -> gj(i,kloc,j).
+!! Both sides keep i fastest, so this is a coalesced copy (no transpose).
+!! Launch: grid=(np0/tile_dim, np2/tile_dim, nz), block=(tile_dim,block_rows)
+Attributes(global) &
+subroutine configure_gj &
+( odata, idata, np0, np1, np2, batch, kid, tile_dim )
+
+   use global_host, only: block_rows
+   implicit none
+   real(r8), intent(out) :: odata(*) !<--(np0,nz,np2)
+   real(r8), intent(in)  :: idata(*) !<--(np0,np1,np2)
+   integer(i4), value, intent(in) :: np0, np1, np2
+   integer(i4), value, intent(in) :: batch, kid, tile_dim
+   !-------------------------------------------------
+   integer(i4) :: x, y, zloc, zglb, nz, j
+   !-------------------------------------------------
+
+   x = (blockIdx%x-1) * tile_dim + threadIdx%x
+   y = (blockIdx%y-1) * tile_dim + threadIdx%y
+   zloc = blockIdx%z
+   zglb = zloc + batch*(kid-1)
+   nz = gridDim%z
+   do j = 0, tile_dim-1, block_rows
+      odata(x + np0*(zloc-1) + np0*nz*(y+j-1)) = &
+         idata(x + np0*(zglb-1) + np0*np1*(y+j-1))
+   enddo
+
+end subroutine
+!>======================================================================
+
+!! Store the k batch back: gj(i,kloc,j) -> rsh(i,k,j).
+!! np0=ny (n2md), np1=nx (n1m). Both sides keep i fastest (coalesced copy).
+!! Launch (unchanged): grid=(np0/tile_dim, np1/tile_dim, nz),
+!!                     block=(tile_dim, block_rows)
+Attributes(global) &
+subroutine calc_gj_to_rsh &
+( odata, idata, n3m, x0, y0, np0, np1, batch, kid, tile_dim )
+
+   use global_host, only: block_rows
+   implicit none
+   real(r8),   device, intent(inout) :: odata(*)
+   real(r8),   device, intent(in)    :: idata(*)
+   integer(i4), value, intent(in)    :: n3m
+   integer(i4), value, intent(in)    :: x0,y0    !<--starting index
+   integer(i4), value, intent(in)    :: np0,np1,batch,kid,tile_dim
+   !----------------------------------------------------------
+   integer(i4) :: x, y, zloc, zglb, nz, j
+   !----------------------------------------------------------
+
+   zloc = blockIdx%z
+   zglb = zloc + batch*(kid-1)
+   nz = gridDim%z
+   x = (blockIdx%y-1) * tile_dim + threadIdx%x   !<-- i
+   y = (blockIdx%x-1) * tile_dim + threadIdx%y   !<-- j
+   do j = 0, tile_dim-1, block_rows
+      if (x>=x0 .and. y+j>=y0) then
+         odata(x + np1*(zglb-1) + np1*n3m*(y+j-1)) = &  !<--rsh=GJ
+            idata(x + np1*(zloc-1) + np1*nz*(y+j-1))
+      endif
+   enddo
+
+end subroutine
+!>======================================================================
+
+!>======================================================================
+end module

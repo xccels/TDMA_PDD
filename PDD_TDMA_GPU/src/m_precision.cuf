@@ -1,0 +1,22 @@
+module m_precision
+
+!>--Fortran 2008 standard
+use iso_fortran_env
+integer, parameter :: i4 = int32
+integer, parameter :: i8 = int64
+integer, parameter :: r4 = real32
+integer, parameter :: r8 = real64
+
+!>--Real kinds
+integer, parameter :: kr4 = selected_real_kind(6,37)       !<--single precision (6 digits)
+integer, parameter :: kr8 = selected_real_kind(15,307)     !<--double precision (15 digits)
+
+!>--Integer kinds
+integer, parameter :: ki4 = selected_int_kind(9)           !<--single precision (<+10^9)
+integer, parameter :: ki8 = selected_int_kind(18)          !<--double precision (<+10^18)
+
+!>--Complex kinds
+integer, parameter :: kc4 = kr4                            !<--single precision
+integer, parameter :: kc8 = kr8                            !<--double precision
+
+end module

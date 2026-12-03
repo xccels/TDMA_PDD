@@ -1,0 +1,225 @@
+!>%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+!! PARALLEL DIAGONAL DOMINANT (PDD) SOLVER
+!! Each (i,k) system is processed independently on the GPU.
+!>%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+module m_pdd
+
+use m_precision
+use cudafor
+implicit none
+contains
+
+!>======================================================================
+subroutine pdd_main &
+( au, bu, cu, gj, n2md, n1m, nz )
+
+   use global_dev, only: NSstream, checkstat, yvw=>d_yvw
+   use m_pthomas, only: tdma_pthomas_reald_pdd
+   implicit none
+   real(r8), device, intent(in) :: au(*), bu(*)
+   real(r8), device, intent(inout) :: cu(*)
+   real(r8), device, intent(inout) :: gj(*)
+   integer(i4), intent(in) :: n2md, n1m, nz
+   integer(i4) :: nlines, ncoeff, ntile, smem
+   !----------------------------------------------------------
+   type(dim3) :: grid, block
+   !----------------------------------------------------------
+
+   nlines = n1m*nz
+   ncoeff = n2md*nlines
+   !>--Step 1. Configure the V matrix for each independent system.
+   ntile = (ncoeff+127)/128
+   block = dim3(128, 1, 1)
+   grid = dim3(ntile, 1, 1)
+   call pdd_configure_vmat <<< grid, block, 0, NSstream >>> &
+        ( yvw(1:ncoeff), &
+          yvw(ncoeff+1:2*ncoeff), &
+          au, &
+          cu, &
+          n2md, n1m, nz, ncoeff )
+
+   !>--Steps 2-4. Solve AY=V, AW=W, and AX=GJ in one GPU kernel.
+   grid = dim3((n1m+127)/128, nz, 1)
+   smem = 10*(block%x+1)*block%y*8
+   call tdma_pthomas_reald_pdd <<< grid, block, smem, NSstream >>> &
+        ( au, bu, cu, yvw(1:2*ncoeff), gj, n1m, nz, n2md )
+   call checkstat(cudaStreamSynchronize(NSstream))
+
+   !>--Step 5. Send X(1) and V(1) to the left processor.
+   call pdd_comm_left &
+        ( gj, &
+          yvw(1:ncoeff), &
+          n2md, n1m, nz )
+
+   !>--Step 6. Compute y except for the last processor.
+   call pdd_compute_y &
+        ( gj, &
+          yvw(ncoeff+1:2*ncoeff), &
+          n2md, n1m, nz )
+
+   !>--Step 7. Send y1 to the right processor.
+   call pdd_comm_right &
+        ( nlines )
+
+   !>--Step 8. Compute deltaX and thereby the final solution.
+   call pdd_compute_final_soln &
+        ( gj, &
+          yvw(1:ncoeff), &
+          yvw(ncoeff+1:2*ncoeff), &
+          n2md, n1m, nz )
+   call checkstat(cudaStreamSynchronize(NSstream))
+
+end subroutine
+
+!>======================================================================
+!! Configure V and W. V/W share the (i,k,j) ordering of the coefficients:
+!! q = line + nx*nz*(j-1), line = i + nx*(k-1).
+!!======================================================================
+attributes(global) &
+subroutine pdd_configure_vmat &
+( vv, vw, a, c, n, nx, nz, ncoeff )
+   implicit none
+   real(r8), intent(out) :: vv(*), vw(*)
+   real(r8), intent(in) :: a(*), c(*)
+   integer(i4), value, intent(in) :: n, nx, nz, ncoeff
+   integer(i4) :: q, j
+   !--------------------------------------------------
+
+   q = threadIdx%x + blockDim%x*(blockIdx%x-1)
+   if (q <= ncoeff) then
+      j = (q-1)/(nx*nz) + 1
+      vv(q) = 0.0_r8
+      vw(q) = 0.0_r8
+      if (j == 1) vv(q) = a(q)
+      if (j == n) vw(q) = c(q)
+   endif
+
+end subroutine
+
+!>======================================================================
+!! STEP 5: Exchange first-row values and each system's V endpoint.
+!!======================================================================
+subroutine pdd_comm_left &
+( Xu, Vu, n, nx, nz )
+   use global_host, only: rank,nprocs
+   use global_dev, only: checkstat,sbuf_xv,rbuf_xv,NSstream
+   use mpi
+   implicit none
+   real(r8), device, intent(in) :: xu(*),vu(*)
+   integer(i4), intent(in) :: n,nx,nz
+   integer(i4) :: i,k,line,ierr,sRank,rRank
+   !--------------------------------------------------
+
+   !>--Row j=1 of system line is element line in the (i,k,j) layout.
+   !$cuf kernel do(2) <<< *, *, stream = NSstream >>>
+   do k = 1, nz
+      do i = 1, nx
+         line = i + nx*(k-1)
+         sbuf_xv(line)=xu(line)
+         sbuf_xv(nx*nz+line)=vu(line)
+      enddo
+   enddo
+   call checkstat(cudaStreamSynchronize(NSstream))
+   sRank=modulo(rank-1,nprocs)
+   rRank=modulo(rank+1,nprocs)
+   call MPI_Sendrecv &
+        ( sbuf_xv, 2*nx*nz, MPI_DOUBLE_PRECISION, sRank, rank, &
+          rbuf_xv, 2*nx*nz, MPI_DOUBLE_PRECISION, rRank, rRank, &
+          MPI_COMM_WORLD, MPI_STATUS_IGNORE, ierr )
+
+end subroutine
+
+!>======================================================================
+!! STEP 6: Form the interface correction for every independent system.
+!!======================================================================
+subroutine pdd_compute_y &
+( Xu, Wu, n, nx, nz )
+   use global_host, only: rank,nprocs
+   use global_dev, only: checkstat,NSstream,rbuf_xv,sbuf_y1,y2=>pdd_y2
+   use cudafor
+   implicit none
+   real(r8), device, intent(in) :: xu(*),wu(*)
+   integer(i4), intent(in) :: n,nx,nz
+   integer(i4) :: i,k,line,last
+   real(r8) :: wm,xm,vl,yy
+   !--------------------------------------------------
+
+   if(rank/=nprocs-1) then
+      !$cuf kernel do(2) <<< *, *, stream = NSstream >>>
+      do k = 1, nz
+         do i = 1, nx
+            line = i + nx*(k-1)
+            last = line + nx*nz*(n-1)   !<-- row j=n in the (i,k,j) layout
+            wm = wu(last)
+            xm = xu(last)
+            vl = rbuf_xv(nx*nz+line)
+            yy = (rbuf_xv(line)-vl*xm)/(1.0_r8-wm*vl)
+            y2(i, k, 1) = yy
+            sbuf_y1(line) = xm - wm*yy
+         enddo
+      enddo
+   else
+      !$cuf kernel do(2) <<< *, *, stream = NSstream >>>
+      do k = 1, nz
+         do i = 1, nx
+            line = i + nx*(k-1)
+            sbuf_y1(line) = 0.0_r8
+            y2(i, k, 1) = 0.0_r8
+         enddo
+      enddo
+   endif
+   call checkstat(cudaStreamSynchronize(NSstream))
+
+end subroutine
+
+!>======================================================================
+!! STEP 7: Send all interface correction values to the right rank.
+!!======================================================================
+subroutine pdd_comm_right &
+( ncount )
+   use global_host, only: rank,nprocs
+   use global_dev, only: sbuf_y1,rbuf_y1
+   use mpi
+   implicit none
+   integer(i4), intent(in) :: ncount
+   integer(i4) :: sRank,rRank,ierr
+   !--------------------------------
+
+   sRank=modulo(rank+1,nprocs)
+   rRank=modulo(rank-1,nprocs)
+   call MPI_Sendrecv &
+        ( sbuf_y1, ncount, MPI_DOUBLE_PRECISION, sRank, rank, &
+          rbuf_y1, ncount, MPI_DOUBLE_PRECISION, rRank, rRank, &
+          MPI_COMM_WORLD, MPI_STATUS_IGNORE, ierr )
+
+end subroutine
+
+!>======================================================================
+!! STEP 8: Apply the PDD correction to every element in the local batch.
+!!======================================================================
+subroutine pdd_compute_final_soln &
+( Xu, Vu, Wu, n, nx, nz )
+   use global_dev, only: NSstream,rbuf_y1,y2=>pdd_y2
+   use cudafor
+   implicit none
+   real(r8), device, intent(inout) :: xu(*)
+   real(r8), device, intent(in) :: vu(*),wu(*)
+   integer(i4), intent(in) :: n,nx,nz
+   integer(i4) :: i,j,k,line,idx
+   !----------------------------------------
+
+   !>--(i,k,j) layout; i is the innermost loop so threads access adjacent i.
+   !$cuf kernel do(3) <<< *, *, stream = NSstream >>>
+   do j = 1, n
+      do k = 1, nz
+         do i = 1, nx
+            line = i + nx*(k-1)
+            idx = line + nx*nz*(j-1)
+            xu(idx) = xu(idx) - vu(idx)*rbuf_y1(line) - wu(idx)*y2(i,k,1)
+         enddo
+      enddo
+   enddo
+
+end subroutine
+
+end module m_pdd

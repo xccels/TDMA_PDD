@@ -1,0 +1,260 @@
+!>%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+!!
+!!    BATCH PARAMETERS AND PDD TIMING
+!!
+!!%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+module m_batch
+
+use m_precision
+implicit none
+integer(i4) :: kbatch_m, kfin_m, kres_m
+integer(i8) :: workbufsize_max
+
+contains
+!>======================================================================
+!!    Determine optimal batch sizes for PDD algorithm
+!!======================================================================
+subroutine get_best_batch(NSstream)
+
+   use global_host, only: rank, n1m, n2md, n3m, ntif, dump, batch_size
+   use cudafor
+   use mpi
+   implicit none
+   integer(cuda_stream_kind), intent(in) :: NSstream
+   !------------------------------------------------
+   integer(i4) :: batch, batch_start, batch_end
+   integer(i4) :: istat, ierr
+   integer(i4) :: fin, res
+   integer(i8) :: free0, free1, free2, total, usage
+   integer(i8) :: memory_alloc, memory_pinned, memory_tot, worksize
+   real(r8) :: t_loc, t_min
+   real(r8), allocatable, device :: tmpW(:)
+   !------------------------------------------------
+
+   !>--Estimate non-workspace memory used by the solver
+   memory_alloc = 0d0
+   memory_pinned = 0d0
+   memory_tot = memory_alloc + memory_pinned
+
+   !>--Get available device memory before testing the batch
+   istat = cudaMemGetInfo(free0,total)
+   if (rank == 0) then
+      write(*,'(a,f7.3,a,f9.3,a)') &
+         ' Device memory used = ', (total-free0)/1024.0/1024.0/1024.0, &
+         'GB, free = ', free0/1024.0/1024.0, 'MB'
+      print *,'Optimizing PDD_TDMA batch size...'
+   endif
+
+   !>===========================================================
+	!!        Determine kbatch_m for the TDMA
+   !!===========================================================
+   !! Workspace required by one PDD system batch (in real(r8) elements):
+   !!    > d_gj:       (n2md*n1m*kbatch)
+   !!    > sbuf_y1:    (n1m*kbatch)
+   !!    > rbuf_y1:    (n1m*kbatch)
+   !!    > pdd_y2:     (n1m*kbatch)
+   !!    > sbuf_xv:    (2*n1m*kbatch)
+   !!    > rbuf_xv:    (2*n1m*kbatch)
+   !!-----------------------------------------------------------
+   !>--Set the range of batch indices for testing
+   if ( ntif >  200 .or. dump >= 1 ) batch_end = n3m
+   if ( ntif <= 200 .and. dump <= 0 ) batch_end = min(5,n3m) ! Reduced search
+   batch_start = 1
+   if ( batch_size /= 0 ) then   
+      batch_start = batch_size
+      batch_end = batch_size
+   endif
+
+   t_min = huge(0.0_r8)
+   do batch = batch_start,batch_end
+
+      !>--Estimate the PDD workspace and check device capacity
+      worksize = 1_i8*n1m*n2md*batch + 7_i8*n1m*batch
+      istat = cudaMemGetInfo(free1,total)
+      allocate(tmpW(worksize))
+      istat = cudaMemGetInfo(free2,total)
+      deallocate(tmpW)
+      usage = free1-free2
+
+      if (rank == 0) write(*,'(a,f9.3,a)') &
+         'free = ', (free0-usage-memory_tot)/1024.0_r8/1024.0_r8, 'MB'
+      if (usage+memory_tot >= free0) then
+         if (rank == 0) write(*,'(a,i0,3x,a)') &
+            '  > batch  = ',batch,'out of memory!'
+         exit
+      endif
+
+      !>--Measure PDD timing for full and residual k batches
+      fin = n3m/batch
+      res = mod(n3m,batch)
+      call measure_pdd(NSstream,n2md,n1m,batch,fin,res,t_loc)
+      if (rank == 0) write(*,'(a,i0,f11.6)') '  > batch  = ',batch,t_loc
+      !>--Keep the fastest batch and its workspace requirement
+      if (t_loc < t_min) then
+         t_min = t_loc
+         kbatch_m = batch
+         kfin_m = fin
+         kres_m = res
+         workbufsize_max = worksize
+      endif
+   enddo
+
+   !>===========================================================
+   !!                      Report results
+   !!===========================================================
+   if (rank == 0) then
+      print *,'------------------------------------------------------'
+      write(*,'(4x,a,7x,a)') 'batch','TDMA'
+   endif
+   call MPI_Barrier(MPI_COMM_WORLD,ierr)
+   write(*,'(4x,a,i2.2,a,i13)') 'rank[',rank,']:', kbatch_m
+   call MPI_Barrier(MPI_COMM_WORLD,ierr)
+   if (rank == 0) then
+      write(*,'(4x,a,7x,a)') 'memory(MB)','TDMA'
+   endif
+   call MPI_Barrier(MPI_COMM_WORLD,ierr)
+   write(*,'(4x,a,i2.2,a,f13.1)') 'rank[',rank,']:', &
+      real(workbufsize_max,r8)*8.0_r8/1024.0_r8/1024.0_r8
+   call MPI_Barrier(MPI_COMM_WORLD,ierr)
+
+   !>--Share the selected batch parameters across MPI ranks
+   call MPI_Bcast(kbatch_m,1,MPI_INTEGER,0,MPI_COMM_WORLD,ierr)
+   call MPI_Bcast(kfin_m,1,MPI_INTEGER,0,MPI_COMM_WORLD,ierr)
+   call MPI_Bcast(kres_m,1,MPI_INTEGER,0,MPI_COMM_WORLD,ierr)
+   call MPI_Bcast(workbufsize_max,1,MPI_INTEGER8,0,MPI_COMM_WORLD,ierr)
+
+end subroutine
+
+!>======================================================================
+!!    Initialize temporary benchmark data for the PDD timing test
+!!======================================================================
+attributes(global) subroutine initialize_pdd_benchmark_data_kernel &
+   ( a, b, c, vw, d, n, nx, nz )
+
+   implicit none
+   integer(i4), value :: n, nx, nz
+   real(r8), intent(out) :: a(*), b(*), c(*)
+   real(r8), intent(out) :: vw(*), d(*)
+   integer(i4) :: q, j, line_id, ncoeff, nlines
+   !---------------------------------------------------------------------
+
+   nlines = nx*nz
+   ncoeff = n*nlines
+   q = threadIdx%x + blockDim%x*(blockIdx%x-1)
+
+   if (q <= ncoeff) then
+      ! q maps to row j of independent system (i,k).
+      j = (q-1)/nlines + 1
+      line_id = mod(q-1,nlines) + 1
+
+      ! Use small row- and system-dependent changes while keeping
+      ! each test matrix diagonally dominant.
+      a(q) = -0.10_r8 - 0.0001_r8*real(mod(line_id-1,7),r8) &
+                       - 0.0001_r8*real(mod(j-1,5),r8)
+      b(q) =  1.20_r8 + 0.0010_r8*real(mod(line_id-1,7),r8) &
+                       + 0.0020_r8*real(mod(j-1,5),r8)
+      c(q) = -0.10_r8 - 0.0001_r8*real(mod(line_id-1,7),r8) &
+                       - 0.0001_r8*real(mod(j-1,5),r8)
+      if (j == 1) a(q) = 0.0_r8
+      if (j == n) c(q) = 0.0_r8
+
+      ! The PDD kernel solves for V, W, and the physical RHS together.
+      vw(q) = 1.0_r8
+      vw(ncoeff+q) = 1.0_r8
+      d(q) = 1.0_r8
+   endif
+
+end subroutine
+
+!>======================================================================
+!! Launch the benchmark-data initializer; these arrays are only used
+!! by measure_pdd and do not supply coefficients to the production solve.
+!!======================================================================
+subroutine initialize_pdd_benchmark_data(stream,a,b,c,vw,d,n,nx,nz)
+
+   use cudafor
+   implicit none
+   integer(cuda_stream_kind), intent(in) :: stream
+   integer(i4), intent(in) :: n, nx, nz
+   real(r8), device, intent(out) :: a(*), b(*), c(*), vw(*), d(*)
+   type(dim3) :: grid, block
+   !---------------------------------------------------------------------
+
+   block = dim3(128,1,1)
+   grid = dim3((n*nx*nz+127)/128,1,1)
+   call initialize_pdd_benchmark_data_kernel <<<grid,block,0,stream>>> &
+      (a,b,c,vw,d,n,nx,nz)
+
+end subroutine
+
+!>======================================================================
+!!    Measure the PDD kernel with test coefficients varying by system
+!!    and row. Here, system means one independent (i,k) tridiagonal line.
+!!======================================================================
+subroutine measure_pdd(stream,n,nx,batch,fin,res,t_loc)
+
+   use cudafor
+   use mpi
+   use m_pthomas, only: tdma_pthomas_reald_pdd
+   implicit none
+   integer(cuda_stream_kind), intent(in) :: stream
+   integer(i4), intent(in) :: n, nx, batch, fin, res
+   real(r8), intent(out) :: t_loc
+   real(r8), allocatable, device :: a(:), b(:), c(:), vw(:), d(:)
+   integer(i4) :: nz, part, trial, istat, nlines, ncoeff
+   real(r8) :: t1, elapsed
+   type(dim3) :: grid, block
+   integer(i4) :: smem
+   !---------------------------------------------------------------------
+
+   !>--Allocate temporary arrays for the largest tested batch
+   nlines = nx*batch
+   ncoeff = n*nlines
+   allocate(a(ncoeff), b(ncoeff), c(ncoeff), vw(2*ncoeff), d(ncoeff))
+
+   !>--Measure full batches and the residual batch, when present
+   t_loc = 0.0_r8
+   do part = 1, 2
+      nz = batch
+      if (part == 2) nz = res
+      if (nz == 0) cycle
+
+      nlines = nx*nz
+      ncoeff = n*nlines
+
+      !>--Use the same launch shape and shared memory as pdd_main
+      block = dim3(128,1,1)
+      grid = dim3((nx+127)/128,nz,1)
+      smem = 10*(block%x+1)*block%y*8
+
+      !>--Warm up once so launch and first-use costs are excluded
+      call initialize_pdd_benchmark_data(stream,a,b,c,vw,d,n,nx,nz)
+      call tdma_pthomas_reald_pdd <<<grid,block,smem,stream>>> &
+         (a,b,c,vw,d,nx,nz,n)
+      istat = cudaStreamSynchronize(stream)
+
+      !>--Restore overwritten inputs before each kernel-only timing
+      elapsed = 0.0_r8
+      do trial = 1, 3
+         call initialize_pdd_benchmark_data(stream,a,b,c,vw,d,n,nx,nz)
+         istat = cudaStreamSynchronize(stream)
+
+         t1 = MPI_Wtime()
+         call tdma_pthomas_reald_pdd <<<grid,block,smem,stream>>> &
+            (a,b,c,vw,d,nx,nz,n)
+         istat = cudaStreamSynchronize(stream)
+         elapsed = elapsed + (MPI_Wtime()-t1)
+      enddo
+
+      elapsed = elapsed/3.0_r8
+      if (part == 1) elapsed = elapsed*fin
+      t_loc = t_loc + elapsed
+   enddo
+
+   !>--Release temporary benchmark arrays
+   deallocate(a,b,c,vw,d)
+
+end subroutine
+
+!>======================================================================
+end module m_batch

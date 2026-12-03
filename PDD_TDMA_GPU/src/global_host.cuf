@@ -1,0 +1,279 @@
+!>%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+!!
+!!    GLOBAL VARIABLES/SUBROUTINES FOR THE HOST (CPU)
+!!
+!!%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+module global_host
+
+use m_precision
+implicit none
+integer(i4),  parameter :: Vmaj=8, Vmin=3 !<--version (major,minor)
+character(3), parameter :: Month='Feb'    !<--date of the latest update
+character(4), parameter :: Day='17th'
+integer(i4),  parameter :: Year=2022
+
+!>--MPI/OpenMP/CUDA variables
+integer(i4) :: rank, nprocs
+integer(i4) :: tile_dim                  !<--tile size for CUDA transpose
+integer(i4), allocatable :: igpu(:)      !<--device index
+integer(i4), parameter :: padding=1      !<--2CD-stencil
+integer(i4), parameter :: block_rows=8   !<--sub-threads for CUDA transpose
+
+!>--Validation and time evaluation parameters
+integer(i4) :: dump        !<-- 0:no  1:display computation time
+                           !<-- 2:display theoretical PPD error
+integer(i4) :: batch_size  !<-- 0:unchanged  nonzero:fix batch size
+real(r8) :: coef           !<--coefficient for the Y-direction diffusion term
+real(r8) :: walltime_sum
+
+!>--File names
+character(len=30) :: casename, velname
+character(len=80) :: avgname1, avgname2
+character(len=80) :: inflowname, initname
+
+!>--Constants
+integer(i4), parameter :: neclib=0, mdxml=0
+integer(i4), parameter :: mifac=neclib*32+(1-neclib)*19
+real(r8),    parameter :: pi=dacos(-1.0_r8)
+
+!>--Disturbance strip parameters
+integer(i4) :: ds_ix1, ds_ix2    !<--disturbance strip range (node index)
+real(r8) :: ds_a1, ds_a2         !<--disturbance amplitudes
+real(r8) :: ds_f1, ds_f2         !<--nondim. freq.
+real(r8), allocatable :: ds_xi(:)
+real(r8), allocatable :: ds_fx(:)
+
+!>--Grid information
+integer(i4) :: n1m, n2m, n3m     	!<--# of grid cells
+integer(i4) :: n1, n2, n3        	!<--# of grid points
+integer(i4) :: n2md              	!<--# of y-dir cells in each device
+integer(i8) :: ncell, ncell_padding !<--# of total cells in each device
+integer(i4) :: n1mh, n3mh, n1mhct
+
+!>--Simulation parameters
+integer(i4) :: m1mhct
+integer(i4) :: mtri3, mtri1
+integer(i4) :: npin
+integer(i4) :: ntime, ntii, ntif, ntif0
+integer(i4) :: iread, iwall
+integer(i4) :: ireset
+integer(i4) :: ifixcfl
+integer(i4) :: iutop, ivtop, iwtop
+integer(i4) :: iwrinf, ilocin, nwrinf
+real(r8) :: re, rei              !<--Reynolds number
+real(r8) :: nu              		!<--kinematic visicosity
+real(r8) :: residual, cfl_limit
+real(r8) :: dt, time
+real(r8) :: dtsub, dtsubi
+real(r8) :: vper
+real(r8) :: acons, aconsi
+real(r8) :: coutu1, coutu2, coutu3, coutu4, coutu5
+real(r8) :: coutvw1, coutvw2, coutvw3, coutvw4, coutvw5
+real(r8) :: ajc2dref, ajm2dref, ajp2dref
+real(r8) :: dispdx
+
+!>--Post-processing paramters
+integer(i4) :: irestart, ifield, itrace, istats, ifilter
+integer(i4) :: nrestart, nfield, ntrace, nstats
+integer(i4) :: ifixdt, n_fixdt
+real(r8) :: dt_post
+logical :: fixdt_post
+
+!>--statistics option for post-processing
+integer(i4) :: istats_part, istats_dudt
+
+!>--Trace information as a linked list
+type trace_info
+   character(len=10) :: trace_type
+   integer(i4) :: trace_dir
+   integer(i4) :: trace_loc(3)
+   real(r8), allocatable, pinned :: trace_data(:,:)
+   type(trace_info), pointer :: next
+end type
+type trace_list
+   type(trace_info), pointer :: head
+   type(trace_info), pointer :: cur
+   integer(i4) :: num
+end type
+type(trace_list) :: list
+
+!>--For unsteady options
+integer(i4) :: idynbc,initmo,nphz,iphz,nprd,nsubprd,mtime,navphz
+real(r8)    :: prd,oscamp
+
+!>--Mesh variables
+real(r8), allocatable, dimension(:) :: x, y, z        !<--Grid points
+real(r8), allocatable, dimension(:) :: xmp, ymp, zmp  !<--Mid-grid points
+real(r8), allocatable, dimension(:) :: sdx, sdy       !<--Grid spacings
+real(r8), allocatable, dimension(:) :: vdx, vdy       !<--Cell spacings
+real(r8), allocatable, dimension(:) :: ssdx, ssdy     !<--Grid spacing inverse
+real(r8), allocatable, dimension(:) :: vvdx, vvdy     !<--Cell spacing inverse
+real(r8) :: xl, yl, zl                                !<--Domain lengths
+real(r8) :: sdz, sdzi                                 !<--Z-dir grid spacing
+real(r8) :: grid_alpha                                !<--Grid spacing parameter
+
+
+!>--Index variables
+integer(i4), allocatable, dimension(:) :: ipv, jpv, kpv, imv, jmv, kmv
+integer(i4), allocatable, dimension(:) :: ippv, jppv, immv, jmmv
+real(r8),    allocatable, dimension(:) :: fixil, fixiu
+real(r8),    allocatable, dimension(:) :: fixjl, fixju
+
+contains
+!>======================================================================
+!!    CPU global memory allocation
+!!======================================================================
+subroutine malloc_host( i1m, i2m, i3m )
+
+   implicit none
+   integer, intent(in) :: i1m, i2m, i3m
+   integer(i4) :: i1, i2, i3
+   !---------------------------------------------------------------------
+
+	n1 = i1m+1
+	n2 = i2m+1
+   n3 = i3m+1
+	n3m = i3m
+
+   !>--Compute required parameters
+   i1 = i1m+1
+   i2 = i2m+1
+   i3 = i3m+1
+   n1mh = i1m/2 + 1
+   n2md = i2m/nprocs
+   n3mh = i3m/2 + 1
+   ncell = i1m*n2md*i3m
+
+	ncell_padding = i1m*(n2md+2)*i3m
+   m1mhct = i1m*2
+   mtri3 = mdxml*max(2*i3m,105)+(1-mdxml)*2*i3m
+   mtri1 = mdxml*max(2*m1mhct,121)+(1-mdxml)*2*m1mhct
+
+	!>--Initialize total elapsed time
+	walltime_sum = 0d0
+		
+   !>--Allocate mesh variables
+   allocate( x(i1), y(i2), z(i3) )
+   allocate( xmp(0:i1), ymp(0:i2), zmp(i3m) )
+   allocate( sdx(i1), sdy(i2), vdx(i1), vdy(i2) )
+   allocate( ssdx(i1), ssdy(i2), vvdx(i1), vvdy(i2) )
+
+   !>--Allocate index variables
+   allocate( ipv(i1), jpv(i2), kpv(i3) )
+   allocate( imv(i1), jmv(i2), kmv(i3) )
+   allocate( ippv(i1), jppv(i2) )
+   allocate( immv(i1), jmmv(i2) )
+   allocate( fixil(i1), fixiu(i1) )
+   allocate( fixjl(i2), fixju(i2) )
+
+end subroutine
+
+!>======================================================================
+!!    Free CPU global memory
+!!======================================================================
+subroutine free_host
+
+   implicit none
+
+   !>--Deallocate GPU index (first allocated in read_infile)
+   deallocate( igpu )
+
+   !>--Deallocate mesh variables
+   deallocate( x, y, z )
+   deallocate( xmp, ymp, zmp )
+   deallocate( sdx, sdy, vdx, vdy )
+   deallocate( ssdx, ssdy, vvdx, vvdy )
+
+   !>--Deallocate index variables
+   deallocate( ipv, jpv, kpv )
+   deallocate( imv, jmv, kmv )
+   deallocate( ippv, jppv )
+   deallocate( immv, jmmv )
+   deallocate( fixil, fixiu )
+   deallocate( fixjl, fixju )
+
+end subroutine
+
+!>======================================================================
+!!    Check whether the simulation should shut down.
+!!    The root processor looks for the file 'killtdma'.
+!!    Other processors receive the resulting flag.
+!!======================================================================
+function check_shutdown() result(done)
+
+   use mpi
+   implicit none
+   logical :: done
+   integer(i4) :: ierr
+
+   if (rank == 0) then
+      call MPI_File_delete('./killtdma',MPI_INFO_NULL,ierr)
+      if (ierr == 0) then
+         done = .true.
+      else  !<--file does not exist
+         done = .false.
+      endif
+   endif
+   call MPI_Bcast(done,1,MPI_LOGICAL,0,MPI_COMM_WORLD,ierr)
+
+end function
+
+!>======================================================================
+!!    MISCELLANEOUS STUFF 
+!!======================================================================
+subroutine dump_version
+
+   implicit none
+   character(len=10) :: dates,times,timezones
+   write(*,*)
+   write(*,'(a)') &
+         ' ******************************************************************'
+   write(*,'(a)') &
+         ' *********************                       **********************'
+   write(*,'(a,i1,a,i1,a)') &
+         ' *********************   PPD_TDMA ver. ',Vmaj,'.',Vmin,'   **********************'
+   write(*,'(a,a,a,a,a,i4,a)') &
+         ' ***************   Last revised: ',Month,'. ',Day,'. ',Year,'   ****************'
+   write(*,'(a)') &
+   		' *** Used single-GPU TDMA: manual code based on parallel-Thomas ***'
+	write(*,'(a)') &
+         ' ***                                                            ***'
+   write(*,'(a)') &
+         ' ******************************************************************'
+   write(*,*)
+
+   call date_and_time(dates,times,timezones) 
+   write(*,*) ' Program starting at  ',&
+      times(1:2),':',times(3:4),&
+      ', ',dates(7:8),'/',dates(5:6),'/',dates(1:4)
+   write(*,*)
+
+end subroutine
+
+!>======================================================================
+subroutine dump_solvetime( ntime, walltime )
+
+   implicit none
+   integer(i4), intent(in) :: ntime
+   real(r8), intent(in) :: walltime
+
+	if (ntime /= 1) then
+		walltime_sum = walltime_sum + walltime
+	endif
+
+   print *,&
+   '------------------------------------------------------------------'
+   write(*,'(a,i9,a,f34.6,a)') &
+   ' Time taken for step', ntime, ': ', walltime,' s'
+	if (dump >= 1 .and. ntime > 1) then
+		write(*,'(a,f30.6,a)') &
+		' Average time taken for each step: ', walltime_sum/(ntime-1),' s'
+	endif
+   print *,&
+   '------------------------------------------------------------------'
+   print *,''
+
+end subroutine
+
+!>======================================================================
+end module

@@ -1,0 +1,134 @@
+!>%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+!!
+!!    Tri-Diagonal Matrix Algorithm (TDMA)
+!!       > GPU Thomas solvers for real tridiagonal systems
+!!
+!!    CONTAINS
+!!       > tdma_pthomas_reald_pdd
+!!
+!!%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+module m_pthomas
+
+use m_precision
+use cudafor
+contains
+
+!>==============================================================================
+!> This kernel is adapted from PaScaL_TDMA.
+!>
+!> This kernel solves the tridiagonal system
+!>
+!>        A x = d
+!>
+!> where d is complex-valued and A is a real-valued tridiagonal
+!> coefficient matrix.
+!>
+!> Reference:
+!>   title  = "Parallel and Scalable Library for Tridiagonal Matrix Algorithm"
+!>   author = "Kim, Ki-Ha and Kang, Ji-Hoon and Choi, Jung-Il"
+!>   url    = "https://github.com/MPMC-Lab/PaScaL_TDMA"
+!>   year   = "2019"
+!>==============================================================================
+
+!>======================================================================
+!! Pipelined PDD Thomas solve for V, W, and GJ in one GPU launch.
+!! Coefficients, V/W and GJ all use the (i,k,j) order, so neighboring
+!! threads (neighboring i) access consecutive addresses at every row j.
+!! Normalized C overwrites C.
+!!======================================================================
+attributes(global) subroutine tdma_pthomas_reald_pdd &
+(a,b,c,vw,d,nx,nz,n)
+    implicit none
+
+    integer(i4), value, intent(in) :: nx, nz, n
+    real(r8), intent(in) :: a(*), b(*)
+    real(r8), intent(inout) :: c(*), vw(*), d(*)
+
+    integer(i4) :: i, j, k, ti, tk, base, stride, idx, coeff_idx, vw_base
+    real(r8) :: r
+
+    real(r8), shared :: a1(blockdim%x + 1, blockdim%y)
+    real(r8), shared :: b1(blockdim%x + 1, blockdim%y)
+    real(r8), shared :: c0(blockdim%x + 1, blockdim%y), c1(blockdim%x + 1, blockdim%y)
+    real(r8), shared :: dv0(blockdim%x + 1, blockdim%y), dv1(blockdim%x + 1, blockdim%y)
+    real(r8), shared :: dw0(blockdim%x + 1, blockdim%y), dw1(blockdim%x + 1, blockdim%y)
+    real(r8), shared :: dg0(blockdim%x + 1, blockdim%y), dg1(blockdim%x + 1, blockdim%y)
+    !---------------------------------------------------------------------
+
+    ! Global index of the independent tridiagonal system.
+    i = (blockidx%x - 1)*blockdim%x + threadidx%x
+    k = (blockidx%y - 1)*blockdim%y + threadidx%y
+    if (i > nx .or. k > nz) return
+
+    ti = threadidx%x
+    tk = threadidx%y
+    vw_base = i + nx*(k - 1)
+
+    ! RHS and V/W values use the (i,k,j) layout: row j is stride nx*nz.
+    base = vw_base
+    stride = nx*nz
+
+    coeff_idx = i + nx*(k - 1)
+    b1(ti, tk) = b(coeff_idx)
+    c1(ti, tk) = c(coeff_idx) / b1(ti, tk)
+    dv1(ti, tk) = vw(vw_base) / b1(ti, tk)
+    dw1(ti, tk) = vw(vw_base + n*nx*nz) / b1(ti, tk)
+    dg1(ti, tk) = d(base) / b1(ti, tk)
+    c(coeff_idx) = c1(ti, tk)
+    vw(vw_base) = dv1(ti, tk)
+    vw(vw_base + n*nx*nz) = dw1(ti, tk)
+    d(base) = dg1(ti, tk)
+
+    do j = 2, n
+
+        ! Pipeline copy of the previous row using shared memory.
+        c0(ti, tk) = c1(ti, tk)
+        dv0(ti, tk) = dv1(ti, tk)
+        dw0(ti, tk) = dw1(ti, tk)
+        dg0(ti, tk) = dg1(ti, tk)
+
+        idx = base + stride*(j - 1)
+        coeff_idx = i + nx*(k - 1) + nx*nz*(j - 1)
+        a1(ti, tk) = a(coeff_idx)
+        b1(ti, tk) = b(coeff_idx)
+        c1(ti, tk) = c(coeff_idx)
+        dv1(ti, tk) = vw(idx)
+        dw1(ti, tk) = vw(idx + n*nx*nz)
+        dg1(ti, tk) = d(idx)
+
+        r = 1.0_r8 / (b1(ti, tk) - a1(ti, tk)*c0(ti, tk))
+        dv1(ti, tk) = r*(dv1(ti, tk) - a1(ti, tk)*dv0(ti, tk))
+        dw1(ti, tk) = r*(dw1(ti, tk) - a1(ti, tk)*dw0(ti, tk))
+        dg1(ti, tk) = r*(dg1(ti, tk) - a1(ti, tk)*dg0(ti, tk))
+        if (j < n) then
+            c1(ti, tk) = r*c1(ti, tk)
+        else
+            c1(ti, tk) = 0.0_r8
+        endif
+
+        c(coeff_idx) = c1(ti, tk)
+        vw(idx) = dv1(ti, tk)
+        vw(idx + n*nx*nz) = dw1(ti, tk)
+        d(idx) = dg1(ti, tk)
+
+    enddo
+
+    ! Back substitution uses the normalized upper diagonal stored in C.
+    do j = n - 1, 1, -1
+
+        idx = base + stride*(j - 1)
+        coeff_idx = i + nx*(k - 1) + nx*nz*(j - 1)
+        c0(ti, tk) = c(coeff_idx)
+        dv0(ti, tk) = vw(idx)
+        dw0(ti, tk) = vw(idx + n*nx*nz)
+        dg0(ti, tk) = d(idx)
+        vw(idx) = dv0(ti, tk) - c0(ti, tk)*vw(idx + stride)
+        vw(idx + n*nx*nz) = &
+             dw0(ti, tk) - c0(ti, tk)*vw(idx + n*nx*nz + stride)
+        d(idx) = dg0(ti, tk) - c0(ti, tk)*d(idx + stride)
+
+    enddo
+
+end subroutine
+
+end module

@@ -1,0 +1,292 @@
+!>%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+!!
+!!    GLOBAL VARIABLES/SUBROUTINES FOR THE DEVICE (GPU)
+!!
+!!%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+module global_dev
+
+use cudafor
+use m_precision
+implicit none
+
+!>--RHS variables
+real(r8), allocatable, device :: d_rsh(:), d_exact_soln(:)
+
+!>--Mesh variables
+real(r8), allocatable, dimension(:), device :: d_xmp, d_ymp, d_zmp
+real(r8), allocatable, dimension(:), device :: d_ssdx, d_vvdx
+real(r8), allocatable, dimension(:), device :: d_ssdy, d_vvdy
+real(r8), allocatable, dimension(:), device :: d_sdx
+real(r8), allocatable, dimension(:), device :: d_sdy , d_vdy 
+real(r8), allocatable,               device :: d_sdz , d_sdzi
+
+!>--Index variables
+integer(i4), allocatable, dimension(:), device :: d_ippv, d_immv
+integer(i4), allocatable, dimension(:), device :: d_ipv, d_imv
+integer(i4), allocatable, dimension(:), device :: d_jpv, d_jmv
+integer(i4), allocatable, dimension(:), device :: d_kpv, d_kmv
+real(r8),    allocatable, dimension(:), device :: d_fixil, d_fixiu
+real(r8),    allocatable, dimension(:), device :: d_fixjl, d_fixju
+
+!>--TDMA diagonals
+real(r8), allocatable, dimension(:), device :: d_a, d_b, d_c
+real(r8), allocatable, dimension(:), device :: d_yvw
+
+!>--CUDA streams
+integer(kind=cuda_stream_kind) :: NSstream
+integer(kind=cuda_stream_kind) :: D2Hstream
+integer(kind=cuda_stream_kind) :: H2Dstream
+
+!>--Workspace for the TDMA solver
+real(r8), allocatable, dimension(:),   device, target :: nswork
+real(r8), pointer,     dimension(:),   device :: d_gj
+
+!>--PDD stuff
+real(r8), pointer, dimension(:), device :: sbuf_xv
+real(r8), pointer, dimension(:), device :: rbuf_xv
+real(r8), pointer, dimension(:), device :: sbuf_y1
+real(r8), pointer, dimension(:), device :: rbuf_y1
+real(r8), pointer, dimension(:,:,:), device :: pdd_y2
+
+contains
+!>======================================================================
+!!    GPU global memory allocation
+!!======================================================================
+subroutine malloc_device
+
+   use iso_c_binding
+   use global_host, only: rank, nprocs, n1m, n2m, n2md, n3m, n1, n2, n3, &
+                          ncell_padding, padding, &
+								  iwrinf, iwall, ds_ix1, ds_ix2, &
+								  istats, ifield, ifilter
+   use cudafor
+   use mpi
+   use m_batch
+   implicit none
+   type(c_devptr) :: cptr
+   integer(i8) :: disp
+   integer(i4) :: i, k, ierr
+   !---------------------------------------------------------------------
+
+   write(*,'(a,i2.2,a)') ' rank[', rank, ']: Malloc Device...'
+
+   !>--RHS variables
+   allocate( d_rsh(ncell_padding), d_exact_soln(ncell_padding) )
+
+   !>--Index variables
+   allocate( d_ippv(n1), d_immv(n1) )
+   allocate( d_ipv(n1), d_imv(n1) )
+   allocate( d_jpv(n2), d_jmv(n2) )
+   allocate( d_kpv(n3), d_kmv(n3) )
+   allocate( d_fixil(n1), d_fixiu(n1) )
+   allocate( d_fixjl(n2md), d_fixju(n2md) ) !<--local scope (size n2md)
+
+   !>--Mesh variables
+   allocate( d_xmp(n1m), d_ymp(n2m), d_zmp(n3m) )
+   allocate( d_ssdx(n1), d_vvdx(n1) )
+   allocate( d_ssdy(n2), d_vvdy(n2) )
+   allocate( d_sdx(n1) )
+   allocate( d_sdy(n2),  d_vdy(n2) )
+   allocate( d_sdz, d_sdzi )
+
+   !>--Create streams
+   call checkstat( cudaStreamCreate(NSstream) )
+   call checkstat( cudaStreamCreate(D2Hstream) )
+   call checkstat( cudaStreamCreate(H2Dstream) )
+
+   if (rank == 0) print *
+   call MPI_Barrier(MPI_COMM_WORLD, ierr)
+
+   !>---------------------------------------
+   !! Find the optimal batch size for PDD
+   !!---------------------------------------
+   call get_best_batch( NSstream )
+
+   !>--Initialize the CUDA-aware MPI cache for the largest PDD message
+   call mpi_cache
+
+   allocate( d_a(n1m*n2md*kbatch_m), &
+             d_b(n1m*n2md*kbatch_m), &
+             d_c(n1m*n2md*kbatch_m) )
+   allocate( d_yvw(2*n2md*n1m*kbatch_m) )
+
+   !>----------------------------------------
+   !! Workspace for the Navier-Stokes solver
+   !!----------------------------------------
+   allocate( nswork(workbufsize_max) )
+
+   !>--PDD workspace for one RHS, reused by each solve
+   disp = 0
+   cptr = c_devloc( nswork(1+disp) )
+   call c_f_pointer( cptr, d_gj, [n2md*n1m*kbatch_m] )
+
+   disp = disp + n2md*n1m*kbatch_m
+   cptr = c_devloc( nswork(1+disp) )
+   call c_f_pointer( cptr, sbuf_y1, [n1m*kbatch_m] )
+   disp = disp + n1m*kbatch_m
+   cptr = c_devloc( nswork(1+disp) )
+   call c_f_pointer( cptr, rbuf_y1, [n1m*kbatch_m] )
+   disp = disp + n1m*kbatch_m
+   cptr = c_devloc( nswork(1+disp) )
+   call c_f_pointer( cptr, pdd_y2, [n1m,kbatch_m,1] )
+   disp = disp + n1m*kbatch_m
+   cptr = c_devloc( nswork(1+disp) )
+   call c_f_pointer( cptr, sbuf_xv, [2*n1m*kbatch_m] )
+   disp = disp + 2*n1m*kbatch_m
+   cptr = c_devloc( nswork(1+disp) )
+   call c_f_pointer( cptr, rbuf_xv, [2*n1m*kbatch_m] )
+
+   call MPI_Barrier(MPI_COMM_WORLD, ierr)
+   if (rank == 0) print *
+
+end subroutine
+
+!>======================================================================
+!!    Free GPU global memory
+!!======================================================================
+subroutine free_device
+
+   use global_host, only: rank, nprocs, iwrinf, iwall, &
+	  							  istats, ifield, ifilter
+   implicit none
+
+   write(*,'(a,i2.2,a)') ' rank[', rank, ']: Free Device...'
+
+   !>--RHS variables
+   deallocate( d_rsh, d_exact_soln )
+
+   !>--Index variables
+   deallocate( d_ippv, d_immv )
+   deallocate( d_ipv, d_imv )
+   deallocate( d_jpv, d_jmv )
+   deallocate( d_kpv, d_kmv )
+   deallocate( d_fixil, d_fixiu )
+   deallocate( d_fixjl, d_fixju )
+
+   !>--Mesh variables
+   deallocate( d_xmp, d_ymp, d_zmp )
+   deallocate( d_ssdx, d_vvdx )
+   deallocate( d_ssdy, d_vvdy )
+   deallocate( d_sdx )
+   deallocate( d_sdy, d_vdy )
+   deallocate( d_sdz, d_sdzi )
+
+   !>--TDMA diagonals
+   deallocate( d_a, d_b, d_c )
+   deallocate( d_yvw )
+
+   !>--Destroy streams
+   call checkstat( cudaStreamDestroy(NSstream)  )
+   call checkstat( cudaStreamDestroy(D2Hstream) )
+   call checkstat( cudaStreamDestroy(H2Dstream) )
+
+   !>--MPI stuff
+
+   !>--Workspace for the Navier-Stokes solver
+   deallocate( nswork ) 
+
+   if (rank == 0) print *
+
+end subroutine
+
+!>======================================================================
+!!    Copy global memory from CPU -> GPU
+!!======================================================================
+subroutine copy_host2dev
+
+   use global_host
+   use mpi
+   implicit none
+   integer(i4) :: ierr
+   real(r8) :: t1, t2
+   !---------------------------------------------------------------------
+
+   call MPI_Barrier(MPI_COMM_WORLD,ierr)
+   t1 = MPI_Wtime()
+   if (rank == 0) print *,'Copying H -> D...'
+
+   !>--Mesh variables
+   d_xmp = xmp; d_ymp = ymp; d_zmp = zmp
+   d_ssdx = ssdx; d_vvdx = vvdx
+   d_ssdy = ssdy; d_vvdy = vvdy
+   d_sdx = sdx
+   d_sdy = sdy;   d_vdy = vdy
+   d_sdz = sdz;   d_sdzi = sdzi
+
+   !>--Index variables
+   d_ippv = ippv;   d_immv = immv
+   d_ipv = ipv;   d_imv = imv
+   d_jpv = jpv;   d_jmv = jmv
+   d_kpv = kpv;   d_kmv = kmv
+
+end subroutine
+
+!>======================================================================
+subroutine set_smem
+
+   use cudafor
+   call checkstat( cudaDeviceSetCacheConfig(cudaFuncCachePreferShared) )
+   call checkstat( cudaDeviceSetSharedMemConfig(cudaSharedMemBankSizeEightByte) )
+
+end subroutine
+
+!>======================================================================
+!!    Initialize the CUDA-aware MPI cache for the PDD message size
+!!======================================================================
+subroutine mpi_cache
+
+   use global_host, only: rank, nprocs, n1m
+   use m_batch, only: kbatch_m
+   use mpi
+   implicit none
+   integer(i4) :: ierr
+   integer(i4) :: sRank, rRank
+   real(r8), allocatable, device :: sdummy(:)
+   real(r8), allocatable, device :: rdummy(:)
+   !---------------------------------------------------------------------
+
+   allocate( sdummy(2*n1m*kbatch_m) )
+   allocate( rdummy(2*n1m*kbatch_m) )
+   sdummy = 0.0_r8
+   rdummy = 0.0_r8
+   sRank = modulo(rank-1,nprocs)
+   rRank = modulo(rank+1,nprocs)
+   call MPI_Sendrecv( sdummy, 2*n1m*kbatch_m, MPI_DOUBLE_PRECISION, sRank, rank, &
+                      rdummy, 2*n1m*kbatch_m, MPI_DOUBLE_PRECISION, rRank, rRank, &
+                      MPI_COMM_WORLD, MPI_STATUS_IGNORE, ierr )
+   deallocate( sdummy )
+   deallocate( rdummy )
+
+end subroutine
+
+!>======================================================================
+!!    MISCELLANEOUS STUFF
+!!======================================================================
+subroutine checkstat(status)
+   use cudafor
+   use mpi
+   implicit none
+   integer(i4), intent(in) :: status
+   integer(i4) :: ierr
+   !---------------------------------------------------------------------
+
+   if (status /= cudaSuccess) then
+      write(0,'(a,i0,a)',advance='no') " CUDA error code ",status,": "
+      write(*,*) cudaGetErrorString(status)
+      call MPI_Abort(MPI_COMM_WORLD,1,ierr)
+   endif
+
+end subroutine
+logical function isnan(dat)
+   implicit none
+   real(r8) :: dat
+   if (dat /= dat) then
+      isnan = .true.
+   else
+      isnan = .false.
+   endif
+   return      
+end
+
+!>======================================================================
+end module
