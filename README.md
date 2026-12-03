@@ -1,9 +1,9 @@
-# Pipelined_PDD_TDMA: Parallel Tridiagonal Matrix Algorithm Libraries for CPUs and GPUs
+# Pipelined_PDD_TDMA: Multi-dimensional Parallel Tridiagonal Matrix Algorithm Libraries for CPUs and GPUs
 
 ![](https://img.shields.io/badge/Fortran-Fortran_90%20%7C%20CUDA_Fortran-blue.svg)
 ![](https://img.shields.io/badge/license-BSD_3--Clause-blue.svg)
 
-This repository collects three multi-dimensional parallel tridiagonal matrix algorithm (TDMA)
+This repository collects three parallel tridiagonal matrix algorithm (TDMA)
 libraries for large-scale simulations on distributed-memory systems. The PDD-based libraries target
 diagonally dominant tridiagonal systems, and the PPT-based Pipelined_TDMA targets general
 tridiagonal systems. Each library is self-contained in its
@@ -11,9 +11,9 @@ own folder with its own build files, example problem, README and LICENSE.
 
 | Folder | Library | Description | Hardware | Language | Compiler / MPI |
 |---|---|---|---|---|---|
-| [`PDD_TDMA_CPU`](./PDD_TDMA_CPU) | PDD_TDMA (CPU) | Multi-dimensional TDMA for **diagonally dominant tridiagonal systems** using the parallel diagonal dominant (PDD) algorithm | Multi-core CPUs | Fortran 90 + MPI | MVAPICH2 2.3.6, Intel Fortran Compiler 18.0.3 |
-| [`PDD_TDMA_GPU`](./PDD_TDMA_GPU) | PDD_TDMA (GPU) | Multi-dimensional TDMA for **diagonally dominant tridiagonal systems** using the PDD algorithm, with a batched Thomas kernel for the local systems | Multi-GPU | CUDA Fortran + MPI | NVIDIA HPC SDK 24.1 |
-| [`Pipelined_TDMA`](./Pipelined_TDMA) | Pipelined_TDMA | Multi-dimensional TDMA for **general tridiagonal systems** using a pipelined parallel partition (PPT) divide-and-conquer method that overlaps communication with computation | Multi-GPU | CUDA Fortran + CUDA-aware MPI | NVIDIA HPC SDK 24.1 |
+| [`PDD_TDMA_CPU`](./PDD_TDMA_CPU) | PDD_TDMA (CPU) | For **diagonally dominant tridiagonal systems**, using the parallel diagonal dominant (PDD) algorithm | Multi-core CPUs | Fortran 90 + MPI | MVAPICH2 2.3.6, Intel Fortran Compiler 18.0.3 |
+| [`PDD_TDMA_GPU`](./PDD_TDMA_GPU) | PDD_TDMA (GPU) | For **diagonally dominant tridiagonal systems**, using the PDD algorithm with a batched Thomas kernel for the local systems | Multi-GPU | CUDA Fortran + MPI | NVIDIA HPC SDK 24.1 |
+| [`Pipelined_TDMA`](./Pipelined_TDMA) | Pipelined_TDMA | For **general tridiagonal systems**, using a pipelined parallel partition (PPT) divide-and-conquer method that overlaps communication with computation | Multi-GPU | CUDA Fortran + MPI | NVIDIA HPC SDK 24.1 |
 
 ## Quick start
 
